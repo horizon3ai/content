@@ -91,6 +91,8 @@ EXPECTED_S1_RECORD: dict[str, Any] = {
     "vuln_category": "SECURITY_MISCONFIGURATION",
     "first_seen_at": "2026-10-01T08:15:30.123Z",
     "last_seen_at": "2026-11-03T09:30:00.000Z",
+    "last_mitigated_at": None,
+    "last_mitigated_op_id": None,
     "first_found_op_id": "0b000000-0001-4000-8000-000000000001",
     "last_found_op_id": "0b000000-0003-4000-8000-000000000003",
     "last_pentested_op_id": "0b000000-0003-4000-8000-000000000003",
@@ -101,6 +103,7 @@ EXPECTED_S1_RECORD: dict[str, Any] = {
     "critical_impacts_count": 1,
     "credentials_count": 0,
     "downstream_impact_types_and_counts": ["DomainCompromise,1", "SensitiveDataExposure,4"],
+    "is_one_click_verify": True,
     "affected_asset_name": "dc01.corp.example.com (192.0.2.8)",
     "affected_asset_short_name": "dc01",
     "affected_asset_type": "HOST",
@@ -553,7 +556,10 @@ def test_shipped_constants() -> None:
     assert NodeZero.MAX_PAGES_PER_FETCH == 50
     assert NodeZero.MAX_MODIFIED_PAGES == 50
     assert timedelta(days=1) == NodeZero.LOOKBACK
-    assert NodeZero.LAST_RUN_VERSION == 2
+    assert NodeZero.LAST_RUN_VERSION == 3
+    assert NodeZero.PREVIOUS_LAST_RUN_VERSION == 2
+    assert NodeZero.LAST_RUN_MAX_BYTES == 1024 * 1024
+    assert NodeZero.LAST_RUN_TRIM_BYTES == 900 * 1024
     assert NodeZero.SERIES_ID_LENGTH == 32
     assert NodeZero.CREATED_KEY_LENGTH == 16
     assert NodeZero.DATE_FORMAT == "%Y-%m-%d"
@@ -789,6 +795,7 @@ def test_series_record_types_and_empty_strings() -> None:
     assert record["context_score_description"] is None
     assert record["first_seen_at"] == "2026-09-12T08:00:00.000Z"
     assert record["last_seen_at"] == "2026-11-04T23:59:59.999Z"
+    assert record["last_mitigated_at"] == "2026-10-15T00:00:00.000Z"
     assert record["remediation"] == "**References**\n- [Hardening guide](https://www.example.com/hardening)"
     assert record["proof_types"] == []
     assert record["downstream_impact_types_and_counts"] == []
@@ -1348,43 +1355,70 @@ def test_window_start_is_one_day_behind_the_cursor() -> None:
         {},
         {"last_fetch_date": "2026-10-01T00:00:00", "last_ids": ["3e000000-0001-4000-8000-000000000001"]},  # version 1
         {"version": 1, "cursor_date": "2026-11-09", "page": 4, "created": ["abc"]},
-        {"version": 3, "cursor_date": "2026-11-09", "page": 4, "created": ["abc"]},
+        {"version": 4, "cursor_date": "2026-11-09", "page": 4, "created": {"abc": "2026-11-09"}},
         {"version": "2", "cursor_date": "2026-11-09", "page": 4, "created": ["abc"]},
     ],
 )
 def test_unknown_or_version_1_last_run_starts_fresh(raw_last_run: Any) -> None:
     assert NodeZero.load_last_run(raw_last_run, FIRST_FETCH) == {
-        "version": 2,
+        "version": 3,
         "cursor_date": "2026-11-03",
         "page": 1,
-        "created": [],
+        "created": {},
         "gate": None,
     }
 
 
-def test_version_2_last_run_kept_and_repaired() -> None:
-    kept = {
+def test_version_2_last_run_migrates_with_every_key_kept() -> None:
+    """A pack 2.0.0 lastRun keeps every stored key, dated with its cursor: starting fresh would give every series that
+    already has an incident a second one."""
+    gate = {"marker": SETTLED_MARKER, "severities": ["CRITICAL", "HIGH"], "read_at": "2026-11-10T11:00:00.000Z"}
+    version_2 = {
         "version": 2,
         "cursor_date": "2026-11-09",
         "page": 4,
-        "created": ["00000001aaaa4000", "00000002aaaa4000"],
-        "gate": {"marker": SETTLED_MARKER, "severities": ["CRITICAL", "HIGH"], "read_at": "2026-11-10T11:00:00.000Z"},
+        "created": ["00000002aaaa4000", "00000001aaaa4000"],
+        "gate": gate,
     }
-    assert NodeZero.load_last_run(copy.deepcopy(kept), FIRST_FETCH) == kept
+    assert NodeZero.load_last_run(copy.deepcopy(version_2), FIRST_FETCH) == {
+        "version": 3,
+        "cursor_date": "2026-11-09",
+        "page": 4,
+        "created": {"00000001aaaa4000": "2026-11-09", "00000002aaaa4000": "2026-11-09"},
+        "gate": gate,
+    }
     repaired = NodeZero.load_last_run(
         {"version": 2, "cursor_date": "11/09/2026", "page": 0, "created": ["a", "", None, 5]}, FIRST_FETCH
     )
-    assert repaired == {"version": 2, "cursor_date": "2026-11-03", "page": 1, "created": ["a"], "gate": None}
+    assert repaired == {"version": 3, "cursor_date": "2026-11-03", "page": 1, "created": {"a": "2026-11-03"}, "gate": None}
     assert (
         NodeZero.load_last_run({"version": 2, "cursor_date": "2026-11-09", "page": "x", "created": "a"}, FIRST_FETCH)["page"] == 1
     )
     assert NodeZero.load_last_run({"version": 2, "page": -3}, FIRST_FETCH) == {
-        "version": 2,
+        "version": 3,
         "cursor_date": "2026-11-03",
         "page": 1,
-        "created": [],
+        "created": {},
         "gate": None,
     }
+
+
+def test_version_3_last_run_kept_and_repaired() -> None:
+    kept = {
+        "version": 3,
+        "cursor_date": "2026-11-09",
+        "page": 2,
+        "created": {"00000001aaaa4000": "2026-10-01", "00000002aaaa4000": "2026-11-09"},
+        "gate": None,
+    }
+    assert NodeZero.load_last_run(copy.deepcopy(kept), FIRST_FETCH) == kept
+    repaired = NodeZero.load_last_run(
+        {"version": 3, "cursor_date": "2026-11-09", "created": {"b": "11/01/2026", "a": "2026-11-01", "": "2026-11-01", 5: "x"}},
+        FIRST_FETCH,
+    )
+    assert repaired["created"] == {"a": "2026-11-01", "b": "2026-11-09"}  # an unreadable date takes the cursor date
+    assert list(repaired["created"]) == ["a", "b"]
+    assert NodeZero.load_last_run({"version": 3, "created": ["a"]}, FIRST_FETCH)["created"] == {}
 
 
 def test_created_key_is_the_first_16_characters_of_the_series_id() -> None:
@@ -1408,7 +1442,7 @@ def test_version_1_last_run_migrates_to_a_fresh_series_fetch(fake: FakeNodeZero,
     incidents, last_run = fetch(client, v1_last_run)
     assert mirror_ids(incidents) == [row["finding_series_uuid"] for row in SERIES_ROWS]
     assert fake.page_inputs()[0]["filter_by_inputs"][0] == {"field_name": "last_seen_date", "greater_than_or_equal": "2026-11-02"}
-    assert last_run["version"] == 2
+    assert last_run["version"] == 3
 
 
 # ----- fetch-incidents -----
@@ -1436,10 +1470,11 @@ def test_fetch_creates_one_incident_per_series(fake: FakeNodeZero, client: NodeZ
     }
     assert raw(incidents[2])["portal_url"] is None  # its weakness is missing from the join
     assert last_run == {
-        "version": 2,
+        "version": 3,
         "cursor_date": "2026-11-05",
         "page": 1,
-        "created": ["2720ffc682ba8108", "9113c1e30d2f9e06", "ec1567267ef50e14"],  # each Weakness Series ID's first 16
+        # each Weakness Series ID's first 16 characters, with the series' last-seen date
+        "created": {"2720ffc682ba8108": "2026-11-05", "9113c1e30d2f9e06": "2026-11-04", "ec1567267ef50e14": "2026-11-03"},
         "gate": {"marker": FIRST_DEFAULT_MARKER, "severities": DEFAULT_SEVERITIES, "read_at": "2026-11-10T12:00:00.000Z"},
     }
     assert fake.page_inputs() == [
@@ -1527,7 +1562,7 @@ def test_row_without_finding_series_uuid_is_skipped_and_logged_as_an_error(
     )
     incidents, last_run = fetch(client, None)
     assert mirror_ids(incidents) == [finding_path(2)]
-    assert last_run["created"] == [seen_key(2)]
+    assert list(last_run["created"]) == [seen_key(2)]
     assert [message for level, message in logs if level == "error"] == [
         "Skipped 2 series that came back without a finding_series_uuid, so they have no ID."
     ]
@@ -1705,10 +1740,10 @@ def test_empty_window_keeps_the_cursor(fake: FakeNodeZero, client: NodeZero.Clie
     incidents, last_run = fetch(client, {"version": 2, "cursor_date": "2026-11-09", "page": 1, "created": ["abc"]})
     assert incidents == []
     assert last_run == {
-        "version": 2,
+        "version": 3,
         "cursor_date": "2026-11-09",
         "page": 1,
-        "created": ["abc"],
+        "created": {"abc": "2026-11-09"},
         "gate": {"marker": FIRST_DEFAULT_MARKER, "severities": DEFAULT_SEVERITIES, "read_at": "2026-11-10T12:00:00.000Z"},
     }
 
@@ -1745,11 +1780,11 @@ def test_late_landing_series_inside_the_lookback_is_fetched(fake: FakeNodeZero, 
     assert mirror_ids(incidents) == [finding_path(2)]
 
 
-def test_created_keys_are_all_time_and_short(fake: FakeNodeZero, client: NodeZero.Client) -> None:
+def test_created_keys_are_kept_and_short(fake: FakeNodeZero, client: NodeZero.Client) -> None:
     fake.add_series([make_series(1, "2026-11-05")])
     old_keys = ["0000000000000001", "ffffffffffffffff"]
     _, last_run = fetch(client, {"version": 2, "cursor_date": "2026-11-05", "page": 1, "created": old_keys})
-    assert last_run["created"] == sorted([*old_keys, seen_key(1)])
+    assert list(last_run["created"]) == sorted([*old_keys, seen_key(1)])
     assert all(len(key) == 16 for key in last_run["created"])
 
 
@@ -1761,7 +1796,7 @@ def test_created_key_prefix_is_what_dedups(fake: FakeNodeZero, client: NodeZero.
     fake.add_series([make_series(1), make_series(2)])
     incidents, last_run = fetch(client, None)
     assert mirror_ids(incidents) == [finding_path(1)]
-    assert last_run["created"] == ["0123456789abcdef"]
+    assert list(last_run["created"]) == ["0123456789abcdef"]
 
 
 def test_stored_key_is_the_series_id_prefix_not_the_path(fake: FakeNodeZero, client: NodeZero.Client) -> None:
@@ -1771,7 +1806,7 @@ def test_stored_key_is_the_series_id_prefix_not_the_path(fake: FakeNodeZero, cli
     created = ["ec1567267ef50e14", S2_PATH[:16], S3["uuid"][:16]]
     incidents, last_run = fetch(client, {"version": 2, "cursor_date": "2026-11-03", "page": 1, "created": created})
     assert mirror_ids(incidents) == [S2_PATH, S3["finding_series_uuid"]]
-    assert last_run["created"] == sorted([*created, "9113c1e30d2f9e06", "2720ffc682ba8108"])
+    assert list(last_run["created"]) == sorted([*created, "9113c1e30d2f9e06", "2720ffc682ba8108"])
 
 
 def test_mirror_direction_none(fake: FakeNodeZero, client: NodeZero.Client) -> None:
@@ -1805,10 +1840,10 @@ def test_failed_join_batch_degrades_only_its_own_series(
         assert (detail["portal_url"] is None) is (25 <= index < 50), index
         assert detail["target_ipv4_addresses"] == ["192.0.2.8"]  # the series ip still fills the address fields
     assert last_run == {
-        "version": 2,
+        "version": 3,
         "cursor_date": "2026-11-05",
         "page": 1,
-        "created": sorted(seen_key(index) for index in range(60)),
+        "created": {seen_key(index): "2026-11-05" for index in sorted(range(60), key=seen_key)},
         "gate": {"marker": FIRST_DEFAULT_MARKER, "severities": DEFAULT_SEVERITIES, "read_at": "2026-11-10T12:00:00.000Z"},
     }
     errors = [message for level, message in logs if level == "error"]
@@ -2932,7 +2967,7 @@ def test_read_new_series_result(fake: FakeNodeZero, client: NodeZero.Client) -> 
     fake.add_series(spread_series(150))
     read = NodeZero.read_new_series(client, NodeZero.load_last_run(None, FIRST_FETCH), DEFAULT_SEVERITIES, 120)
     assert [row["finding_series_uuid"] for row in read.new_series] == [finding_path(index) for index in range(120)]
-    assert read.created == {seen_key(index) for index in range(120)}
+    assert set(read.created) == {seen_key(index) for index in range(120)}
     assert read.page == 2
     assert read.latest_date == "2026-11-03"
     assert read.window_done is False
@@ -2948,34 +2983,86 @@ def test_last_run_size_is_logged(fake: FakeNodeZero, client: NodeZero.Client, lo
     assert [level for level, _ in logs].count("error") == 0
 
 
-def test_each_stored_key_adds_about_20_bytes() -> None:
-    small = {"version": 2, "cursor_date": "2026-11-05", "page": 1, "created": ["0123456789abcdef"]}
-    large = {**small, "created": ["0123456789abcdef"] * 1001}
-    assert len(json.dumps(large)) - len(json.dumps(small)) == 1000 * 20
+def test_each_stored_key_adds_about_34_bytes() -> None:
+    small = {"version": 3, "cursor_date": "2026-11-05", "page": 1, "created": {"0000000000000000": "2026-11-05"}}
+    large = {**small, "created": {f"{index:016x}": "2026-11-05" for index in range(1001)}}
+    assert len(json.dumps(large)) - len(json.dumps(small)) == 1000 * 34
 
 
-@pytest.mark.parametrize("extra_bytes, error", [(0, False), (1, True)])
-def test_last_run_warning_starts_above_one_mebibyte(logs: list[tuple[str, str]], extra_bytes: int, error: bool) -> None:
-    next_run: dict[str, Any] = {"version": 2, "cursor_date": "2026-11-05", "page": 1, "created": ["0123456789abcdef"] * 50_000}
-    next_run["padding"] = ""
-    next_run["padding"] = "x" * (1024 * 1024 - len(json.dumps(next_run)) + extra_bytes)
-    assert len(json.dumps(next_run)) == 1024 * 1024 + extra_bytes
-    NodeZero.log_last_run_size(next_run)
-    assert [level for level, _ in logs].count("error") == (1 if error else 0)
+def dated_last_run(count: int, cursor_date: str = "2026-11-05") -> dict[str, Any]:
+    """A version 3 lastRun with count keys, key i dated i days before 2026-11-04 (so all are before the window)."""
+    created = {f"{index:016x}": to_date(date(2026, 11, 4) - timedelta(days=index)) for index in range(count)}
+    return NodeZero.make_last_run(cursor_date, 1, created)
 
 
-@pytest.mark.parametrize("over", [False, True])
-def test_last_run_over_the_warning_size_is_an_error(
-    logs: list[tuple[str, str]], monkeypatch: pytest.MonkeyPatch, over: bool
+def to_date(value: date) -> str:
+    return value.strftime("%Y-%m-%d")
+
+
+def test_last_run_at_the_cap_is_not_trimmed(logs: list[tuple[str, str]], monkeypatch: pytest.MonkeyPatch) -> None:
+    next_run = dated_last_run(100)
+    monkeypatch.setattr(NodeZero, "LAST_RUN_MAX_BYTES", len(json.dumps(next_run)))
+    assert NodeZero.trim_last_run(next_run) is next_run
+    assert logs == []
+
+
+def test_last_run_over_the_cap_drops_the_oldest_keys_down_to_the_trim_size(
+    logs: list[tuple[str, str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    next_run = {"version": 2, "cursor_date": "2026-11-05", "page": 1, "created": ["0123456789abcdef"] * 3}
+    next_run = dated_last_run(100)
     size = len(json.dumps(next_run))
-    monkeypatch.setattr(NodeZero, "LAST_RUN_ERROR_BYTES", size - 1 if over else size)
-    NodeZero.log_last_run_size(next_run)
-    errors = [message for level, message in logs if level == "error"]
-    assert len(errors) == (1 if over else 0)
-    if over:
-        assert errors[0].startswith(f"NodeZero lastRun stores 3 series keys in {size} bytes. That is over {size - 1} bytes.")
+    monkeypatch.setattr(NodeZero, "LAST_RUN_MAX_BYTES", size - 1)
+    monkeypatch.setattr(NodeZero, "LAST_RUN_TRIM_BYTES", size - 10 * 34)  # room for 90 keys
+    trimmed = NodeZero.trim_last_run(next_run)
+    assert list(trimmed["created"]) == [f"{index:016x}" for index in range(90)]  # keys 90-99 are the oldest
+    assert len(json.dumps(trimmed)) <= size - 10 * 34
+    assert {key: value for key, value in trimmed.items() if key != "created"} == {
+        key: value for key, value in next_run.items() if key != "created"
+    }
+    assert logs == [
+        (
+            "info",
+            f"NodeZero lastRun was {size} bytes, over {size - 1}, so fetch dropped 10 series keys; the oldest last-seen date"
+            " kept is 2026-08-07. A series whose key was dropped gets a new incident if NodeZero finds it again.",
+        )
+    ]
+
+
+def test_trim_never_drops_a_key_the_next_run_re_reads(logs: list[tuple[str, str]], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only keys dated before the next run's window (its cursor minus LOOKBACK) can go: a series the next run re-reads
+    must keep its key, or it would get a second incident at once. Ties go in key order."""
+    created = {"0000000000000003": "2026-11-04", "0000000000000002": "2026-11-01", "0000000000000001": "2026-11-01"}
+    next_run = NodeZero.make_last_run("2026-11-05", 1, created)
+    monkeypatch.setattr(NodeZero, "LAST_RUN_MAX_BYTES", 0)
+    monkeypatch.setattr(NodeZero, "LAST_RUN_TRIM_BYTES", 0)
+    assert NodeZero.trim_last_run(next_run)["created"] == {"0000000000000003": "2026-11-04"}
+    monkeypatch.setattr(NodeZero, "LAST_RUN_TRIM_BYTES", len(json.dumps(next_run)) - 1)
+    assert list(NodeZero.trim_last_run(next_run)["created"]) == ["0000000000000002", "0000000000000003"]
+    monkeypatch.setattr(NodeZero, "LAST_RUN_TRIM_BYTES", 0)
+    only_recent = NodeZero.make_last_run("2026-11-05", 1, {"0000000000000003": "2026-11-04"})
+    assert NodeZero.trim_last_run(only_recent)["created"] == {"0000000000000003": "2026-11-04"}
+    assert logs[-1][1].startswith(
+        f"NodeZero lastRun was {len(json.dumps(only_recent))} bytes, over 0, so fetch dropped 0 series keys; the oldest"
+        " last-seen date kept is 2026-11-04."
+    )
+
+
+def test_fetch_refreshes_dates_trims_and_a_dropped_series_gets_a_new_incident(
+    fake: FakeNodeZero, client: NodeZero.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A re-read row moves its key's date forward; a key dropped by the cap is a series without an incident again."""
+    old = {seen_key(1): "2026-09-01", seen_key(2): "2026-09-02"}
+    fake.add_series([make_series(1, "2026-11-05"), make_series(3, "2026-11-05")])
+    incidents, last_run = fetch(client, NodeZero.make_last_run("2026-11-05", 1, old))
+    assert mirror_ids(incidents) == [finding_path(3)]  # series 1 already has an incident
+    assert last_run["created"] == {seen_key(1): "2026-11-05", seen_key(2): "2026-09-02", seen_key(3): "2026-11-05"}
+    monkeypatch.setattr(NodeZero, "LAST_RUN_MAX_BYTES", 0)
+    monkeypatch.setattr(NodeZero, "LAST_RUN_TRIM_BYTES", 0)
+    fake.add_series([make_series(2, "2026-11-06")])
+    after_trim = {seen_key(1): "2026-11-05", seen_key(3): "2026-11-05"}  # series 2's key was dropped by an earlier trim
+    incidents, trimmed = fetch(client, NodeZero.make_last_run("2026-11-05", 1, after_trim))
+    assert mirror_ids(incidents) == [finding_path(2)]  # so NodeZero finding it again gives it a new incident
+    assert seen_key(2) in trimmed["created"]  # dated 2026-11-06, inside the next window, so this trim keeps it
 
 
 @pytest.mark.parametrize(
@@ -3098,10 +3185,10 @@ def test_series_command_outputs_exactly_the_documented_keys(fake: FakeNodeZero, 
     fake.add_series(copy.deepcopy(SERIES_ROWS))
     result = NodeZero.weakness_series_fetch_command(client, {"since": "2026-11-01"}, ["CRITICAL", "HIGH"])
     documented = series_yml_output_keys()
-    assert len(documented) == len(set(documented)) == 32
+    assert len(documented) == len(set(documented)) == 35
     for output in result.outputs:
         assert sorted(output) == sorted(documented)
-    assert len(NodeZero.build_series_record(S1, W1)) == 47  # the incident record keeps every field
+    assert len(NodeZero.build_series_record(S1, W1)) == 50  # the incident record keeps every field
 
 
 def test_series_command_keys_context_keys_and_yml_outputs_agree() -> None:
@@ -3170,13 +3257,15 @@ def test_weakness_uuid_of_and_make_last_run() -> None:
     assert NodeZero.weakness_uuid_of(S1) == S1["last_weakness_uuid"]
     assert NodeZero.weakness_uuid_of({"last_weakness_uuid": ""}) is None
     assert NodeZero.weakness_uuid_of({}) is None
-    assert NodeZero.make_last_run("2026-11-05", 3, {"b", "a"}) == {
-        "version": 2,
+    made = NodeZero.make_last_run("2026-11-05", 3, {"b": "2026-11-01", "a": "2026-11-02"})
+    assert made == {
+        "version": 3,
         "cursor_date": "2026-11-05",
         "page": 3,
-        "created": ["a", "b"],
+        "created": {"a": "2026-11-02", "b": "2026-11-01"},
         "gate": None,
     }
+    assert list(made["created"]) == ["a", "b"]
 
 
 @pytest.mark.parametrize(

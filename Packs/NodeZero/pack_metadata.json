@@ -2,7 +2,7 @@
     "name": "NodeZero",
     "description": "Horizon3 NodeZero autonomous pentest platform. Fetches NodeZero weakness series as incidents: one incident per weakness on an asset, kept up to date across pentests.",
     "support": "partner",
-    "currentVersion": "2.0.0",
+    "currentVersion": "2.1.0",
     "author": "Horizon3",
     "url": "https://horizon3.ai",
     "email": "support@horizon3.ai",

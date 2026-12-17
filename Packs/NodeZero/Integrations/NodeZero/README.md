@@ -57,6 +57,7 @@ Each fetch reads the weakness series that NodeZero found since the previous fetc
 | Status (OPEN, REGRESSED, MITIGATED, NO_LONGER_FOUND) | NodeZero Lifecycle Status |
 | Number of pentests that found it | NodeZero Pentest Count |
 | Last seen | NodeZero Last Seen |
+| Last mitigated | NodeZero Last Mitigated |
 | Score | NodeZero Weakness Score |
 | Vulnerability category | NodeZero Weakness Category |
 | Whether exploitation was proven, and the proof types | NodeZero Weakness Proven, NodeZero Proof Types |
@@ -64,6 +65,7 @@ Each fetch reads the weakness series that NodeZero found since the previous fetc
 | Context score and its description | NodeZero Context Score, NodeZero Context Score Description |
 | Mitigations and references (only http and https references are linked; others are left out) | NodeZero Remediation |
 | Link to the weakness in NodeZero | NodeZero Portal URL |
+| Eligible for 1-Click Verify | NodeZero One-Click Verify Eligible |
 | Affected asset and its type | NodeZero Affected Asset, NodeZero Affected Asset Type |
 | CISA KEV | NodeZero CISA Known Exploited, NodeZero CISA KEV |
 | Known ransomware campaign use | NodeZero Ransomware Use |
@@ -148,6 +150,8 @@ Returns NodeZero weakness series (the account-wide view of each weakness on an a
 | NodeZero.WeaknessSeries.VulnCategory | String | The vulnerability category. |
 | NodeZero.WeaknessSeries.FirstSeenAt | Date | The date when NodeZero first found the weakness, in ISO 8601 UTC format (for example, 2026-01-15T12:34:56.789Z). |
 | NodeZero.WeaknessSeries.LastSeenAt | Date | The date when NodeZero most recently found the weakness, in ISO 8601 UTC format (for example, 2026-01-15T12:34:56.789Z). |
+| NodeZero.WeaknessSeries.LastMitigatedAt | Date | The date when the weakness was last mitigated, if ever, in ISO 8601 UTC format (for example, 2026-01-15T12:34:56.789Z). |
+| NodeZero.WeaknessSeries.LastMitigatedOpId | String | The ID of the pentest in which the weakness was last mitigated. |
 | NodeZero.WeaknessSeries.FirstFoundOpId | String | The ID of the pentest that first found the weakness. |
 | NodeZero.WeaknessSeries.LastFoundOpId | String | The ID of the pentest that most recently found the weakness. |
 | NodeZero.WeaknessSeries.LastPentestedOpId | String | The ID of the most recent pentest that tested the affected asset, whether or not it found the weakness. |
@@ -158,6 +162,7 @@ Returns NodeZero weakness series (the account-wide view of each weakness on an a
 | NodeZero.WeaknessSeries.CriticalImpactsCount | Number | The number of critical downstream impacts reachable from the weakness. |
 | NodeZero.WeaknessSeries.CredentialsCount | Number | The number of credentials associated with the weakness. |
 | NodeZero.WeaknessSeries.DownstreamImpactTypesAndCounts | String | The downstream impact types and their counts, formatted as Type,count. |
+| NodeZero.WeaknessSeries.IsOneClickVerify | Boolean | Whether the weakness can be re-tested with 1-Click Verify. |
 | NodeZero.WeaknessSeries.AffectedAssetName | String | The name of the affected asset. |
 | NodeZero.WeaknessSeries.AffectedAssetShortName | String | The short name of the affected asset. |
 | NodeZero.WeaknessSeries.AffectedAssetType | String | The type of the affected asset. |
@@ -365,7 +370,7 @@ Deprecated. Use nodezero-weakness-series-fetch instead. Retrieves HIGH and CRITI
 
 - The Weakness Series ID stays the same across pentests, but changes if NodeZero re-identifies the affected asset. The weakness then gets a new incident. For some weaknesses, including web application, cloud, directory and domain findings, it can also change when NodeZero rebuilds the account's weakness history.
 - The NodeZero API has no status-change time, so a move to MITIGATED or NO_LONGER_FOUND doesn't reach the incident. The incident keeps its last status until NodeZero finds the weakness again.
-- The integration remembers every series it has created an incident for, about 20 bytes each, so its fetch state grows with the number of weakness series in the account. An error is logged when it passes 1 MB (about 50,000 series).
+- The integration remembers each series it has created an incident for, with the date NodeZero last found it, about 34 bytes each. When this fetch state passes 1 MB (about 30,000 series), the integration forgets the series NodeZero hasn't found for the longest time, until the state is under 900 KB. If NodeZero finds one of those series again, it gets a new incident. Series that the next fetch reads are never forgotten.
 
 ## Troubleshooting
 

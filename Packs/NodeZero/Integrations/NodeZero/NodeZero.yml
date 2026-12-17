@@ -174,6 +174,12 @@ script:
     - contextPath: NodeZero.WeaknessSeries.LastSeenAt
       description: 'The date when NodeZero most recently found the weakness, in ISO 8601 UTC format (for example, 2026-01-15T12:34:56.789Z).'
       type: Date
+    - contextPath: NodeZero.WeaknessSeries.LastMitigatedAt
+      description: 'The date when the weakness was last mitigated, if ever, in ISO 8601 UTC format (for example, 2026-01-15T12:34:56.789Z).'
+      type: Date
+    - contextPath: NodeZero.WeaknessSeries.LastMitigatedOpId
+      description: 'The ID of the pentest in which the weakness was last mitigated.'
+      type: String
     - contextPath: NodeZero.WeaknessSeries.FirstFoundOpId
       description: 'The ID of the pentest that first found the weakness.'
       type: String
@@ -204,6 +210,9 @@ script:
     - contextPath: NodeZero.WeaknessSeries.DownstreamImpactTypesAndCounts
       description: 'The downstream impact types and their counts, formatted as Type,count.'
       type: String
+    - contextPath: NodeZero.WeaknessSeries.IsOneClickVerify
+      description: 'Whether the weakness can be re-tested with 1-Click Verify.'
+      type: Boolean
     - contextPath: NodeZero.WeaknessSeries.AffectedAssetName
       description: 'The name of the affected asset.'
       type: String

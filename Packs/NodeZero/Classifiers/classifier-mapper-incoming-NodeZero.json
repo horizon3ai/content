@@ -74,6 +74,9 @@
                 "NodeZero Last Seen": {
                     "simple": "last_seen_at"
                 },
+                "NodeZero Last Mitigated": {
+                    "simple": "last_mitigated_at"
+                },
                 "NodeZero Weakness Score": {
                     "simple": "score"
                 },
@@ -143,6 +146,9 @@
                 },
                 "NodeZero Portal URL": {
                     "simple": "portal_url"
+                },
+                "NodeZero One-Click Verify Eligible": {
+                    "simple": "is_one_click_verify"
                 },
                 "NodeZero Affected Asset": {
                     "simple": "affected_asset_name"

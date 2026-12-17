@@ -237,6 +237,15 @@
                                 "index": 1,
                                 "sectionItemType": "field",
                                 "startCol": 0
+                            },
+                            {
+                                "endCol": 2,
+                                "fieldId": "nodezerooneclickverifyeligible",
+                                "height": 22,
+                                "id": "nodezero-next-nodezerooneclickverifyeligible",
+                                "index": 2,
+                                "sectionItemType": "field",
+                                "startCol": 0
                             }
                         ]
                     },
@@ -279,10 +288,19 @@
                             },
                             {
                                 "endCol": 2,
+                                "fieldId": "nodezerolastmitigated",
+                                "height": 22,
+                                "id": "nodezero-history-nodezerolastmitigated",
+                                "index": 3,
+                                "sectionItemType": "field",
+                                "startCol": 0
+                            },
+                            {
+                                "endCol": 2,
                                 "fieldId": "nodezeroopid",
                                 "height": 22,
                                 "id": "nodezero-history-nodezeroopid",
-                                "index": 3,
+                                "index": 4,
                                 "sectionItemType": "field",
                                 "startCol": 0
                             },
@@ -291,7 +309,7 @@
                                 "fieldId": "nodezeroweaknessseriesid",
                                 "height": 22,
                                 "id": "nodezero-history-nodezeroweaknessseriesid",
-                                "index": 4,
+                                "index": 5,
                                 "sectionItemType": "field",
                                 "startCol": 0
                             }

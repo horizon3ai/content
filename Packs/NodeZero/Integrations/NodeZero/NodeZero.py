@@ -57,10 +57,13 @@ MIRROR_CACHE_VERSION = 1
 MIRROR_CACHE_TTL = MIRROR_SCAN_INTERVAL  # never longer than MIRROR_SCAN_INTERVAL; see update_mirror_cache
 MIRROR_CACHE_MAX_BYTES = 1024 * 1024  # every command run reads the whole integration context, so the cache stays small
 DATE_FORMAT = "%Y-%m-%d"
-LAST_RUN_VERSION = 2
+LAST_RUN_VERSION = 3  # 3: each stored series key carries the last-seen date fetch read for it
+PREVIOUS_LAST_RUN_VERSION = 2  # 2: the stored series keys as a list; a version 2 lastRun migrates with every key kept
 SERIES_ID_LENGTH = 32  # hex characters of the Weakness Series ID: sha256(finding_series_uuid), as ServiceNow VR builds it
 CREATED_KEY_LENGTH = 16  # hex characters of a Weakness Series ID kept in lastRun to remember that its incident exists
-LAST_RUN_ERROR_BYTES = 1024 * 1024  # a larger lastRun is logged as an error; each stored series key adds about 20 bytes
+LAST_RUN_ERROR_BYTES = 1024 * 1024  # a larger mirroring scan state is logged as an error
+LAST_RUN_MAX_BYTES = 1024 * 1024  # past this, fetch drops the series keys with the oldest last-seen dates
+LAST_RUN_TRIM_BYTES = 900 * 1024  # and trims lastRun to this, so it doesn't trim again on every run
 
 DEFAULT_FIRST_FETCH = "7 days"
 DEFAULT_MAX_FETCH = 200
@@ -100,6 +103,8 @@ SERIES_COMMAND_KEYS = [
     "vuln_category",
     "first_seen_at",
     "last_seen_at",
+    "last_mitigated_at",
+    "last_mitigated_op_id",
     "first_found_op_id",
     "last_found_op_id",
     "last_pentested_op_id",
@@ -110,6 +115,7 @@ SERIES_COMMAND_KEYS = [
     "critical_impacts_count",
     "credentials_count",
     "downstream_impact_types_and_counts",
+    "is_one_click_verify",
     "affected_asset_name",
     "affected_asset_short_name",
     "affected_asset_type",
@@ -147,6 +153,8 @@ SERIES_FIELDS = """
     first_seen_at
     last_seen_at
     last_seen_date
+    last_mitigated_at
+    last_mitigated_op_id
     first_found_op_id
     last_found_op_id
     last_pentested_op_id
@@ -157,6 +165,7 @@ SERIES_FIELDS = """
     critical_impacts_count
     credentials_count
     downstream_impact_types_and_counts
+    is_one_click_verify
     affected_asset_name
     affected_asset_short_name
     affected_asset_type
@@ -923,6 +932,8 @@ def series_fields(series: dict[str, Any]) -> dict[str, Any]:
         "vuln_category": as_text(series.get("vuln_category")),
         "first_seen_at": to_iso_utc(series.get("first_seen_at")),
         "last_seen_at": to_iso_utc(series.get("last_seen_at")),
+        "last_mitigated_at": to_iso_utc(series.get("last_mitigated_at")),
+        "last_mitigated_op_id": as_text(series.get("last_mitigated_op_id")),
         "first_found_op_id": as_text(series.get("first_found_op_id")),
         "last_found_op_id": as_text(series.get("last_found_op_id")),
         "last_pentested_op_id": as_text(series.get("last_pentested_op_id")),
@@ -933,6 +944,7 @@ def series_fields(series: dict[str, Any]) -> dict[str, Any]:
         "critical_impacts_count": as_int(series.get("critical_impacts_count")),
         "credentials_count": as_int(series.get("credentials_count")),
         "downstream_impact_types_and_counts": as_text_list(series.get("downstream_impact_types_and_counts")),
+        "is_one_click_verify": as_bool(series.get("is_one_click_verify")),
         "affected_asset_name": as_text(series.get("affected_asset_name")),
         "affected_asset_short_name": as_text(series.get("affected_asset_short_name")),
         "affected_asset_type": as_text(series.get("affected_asset_type")),
@@ -1016,28 +1028,49 @@ def created_key(weakness_series_id: str) -> str:
     return weakness_series_id[:CREATED_KEY_LENGTH]
 
 
-def make_last_run(cursor_date: str, page: int, created: Iterable[str], gate: dict[str, Any] | None = None) -> dict[str, Any]:
-    """A version 2 lastRun: the last-seen cursor, the page to resume at, the keys of every series given an incident, and
-    the read gate (see load_fetch_gate), which only a run that read its whole window sets."""
-    return {"version": LAST_RUN_VERSION, "cursor_date": cursor_date, "page": page, "created": sorted(created), "gate": gate}
+def make_last_run(cursor_date: str, page: int, created: dict[str, str], gate: dict[str, Any] | None = None) -> dict[str, Any]:
+    """A version 3 lastRun: the last-seen cursor, the page to resume at, the key of each series given an incident with
+    the latest last-seen date fetch read for it, and the read gate (see load_fetch_gate), which only a run that read its
+    whole window sets."""
+    return {
+        "version": LAST_RUN_VERSION,
+        "cursor_date": cursor_date,
+        "page": page,
+        "created": dict(sorted(created.items())),
+        "gate": gate,
+    }
 
 
 def load_last_run(raw: Any, first_fetch: datetime) -> dict[str, Any]:
     """The fetch state: the last-seen cursor, the page to resume at, the keys of every series given an incident, and the
     read gate.
 
-    A version 1 lastRun (one incident per pentest weakness) starts the series fetch from the first fetch time.
+    A version 2 lastRun (pack 2.0.0) keeps every stored key, dated with its cursor: starting fresh would give every
+    series a second incident. A version 1 lastRun (one incident per pentest weakness) starts the series fetch from the
+    first fetch time.
     """
     raw = raw if isinstance(raw, dict) else {}
-    if raw.get("version") != LAST_RUN_VERSION:
-        return make_last_run(to_api_date(first_fetch), 1, [])
+    version = raw.get("version")
+    if version not in (LAST_RUN_VERSION, PREVIOUS_LAST_RUN_VERSION):
+        return make_last_run(to_api_date(first_fetch), 1, {})
     cursor = raw.get("cursor_date")
-    return make_last_run(
-        cursor if isinstance(cursor, str) and parse_date(cursor) else to_api_date(first_fetch),
-        max(as_int(raw.get("page")) or 1, 1),
-        as_text_list(raw.get("created")),
-        load_fetch_gate(raw.get("gate")),
-    )
+    cursor_date = cursor if isinstance(cursor, str) and parse_date(cursor) else to_api_date(first_fetch)
+    if version == PREVIOUS_LAST_RUN_VERSION:
+        created = dict.fromkeys(as_text_list(raw.get("created")), cursor_date)
+    else:
+        created = load_created(raw.get("created"), cursor_date)
+    return make_last_run(cursor_date, max(as_int(raw.get("page")) or 1, 1), created, load_fetch_gate(raw.get("gate")))
+
+
+def load_created(raw: Any, default_date: str) -> dict[str, str]:
+    """The stored series keys and their last-seen dates. A key with an unreadable date gets default_date."""
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        key: value if isinstance(value, str) and parse_date(value) else default_date
+        for key, value in raw.items()
+        if isinstance(key, str) and key
+    }
 
 
 def load_fetch_gate(raw: Any) -> dict[str, Any] | None:
@@ -1173,7 +1206,7 @@ class SeriesRead(NamedTuple):
     """What one fetch run read from its window."""
 
     new_series: list[dict[str, Any]]  # the series to create incidents for, in last-seen order
-    created: set[str]  # the stored series keys, including those of new_series
+    created: dict[str, str]  # the stored series keys and their last-seen dates, including those of new_series
     page: int  # the page to save in lastRun: where the run stopped, or 1 once the window is done
     latest_date: str  # the cursor to save: the latest last-seen date read once the window is done, else unchanged
     window_done: bool  # whether the run read its window to the end
@@ -1184,7 +1217,8 @@ def read_new_series(client: Client, last_run: dict[str, Any], severities: list[s
 
     The window is the series re-detected since the cursor (minus the lookback), in last-seen order. A series whose key
     is already stored is skipped, so a series never gets a second incident, and a series that turns selected later
-    (its severity rises, or the selection widens) is taken when it is next re-detected.
+    (its severity rises, or the selection widens) is taken when it is next re-detected. Every row read moves its stored
+    key's date to the row's last-seen date, which is what trim_last_run drops the oldest keys by.
 
     A run stops at max_fetch new series, after MAX_PAGES_PER_FETCH pages, or before a new page once
     FETCH_PAGE_BUDGET_SECONDS have passed, and saves the page it stopped at. The next run resumes one page before it: a
@@ -1197,7 +1231,7 @@ def read_new_series(client: Client, last_run: dict[str, Any], severities: list[s
     skipped and logged. A later run picks it up while its last-seen date is still inside the window (the cursor minus
     LOOKBACK); otherwise it is picked up when NodeZero next finds it.
     """
-    created = set(last_run["created"])
+    created = dict(last_run["created"])
     since = window_start(last_run["cursor_date"])
     page_num = max(last_run["page"] - 1, 1)  # re-read the page before the saved one, for rows that moved back
     min_pages = 2 if last_run["page"] > 1 else 1  # a resumed run reads one page past the re-read one, to progress
@@ -1219,12 +1253,15 @@ def read_new_series(client: Client, last_run: dict[str, Any], severities: list[s
                 missing_keys += 1
                 continue
             short_key = created_key(series_id)
+            seen = parse_date(row.get("last_seen_date"))
+            seen_date = to_api_date(seen) if seen else last_run["cursor_date"]
             if short_key in created:
+                created[short_key] = max(created[short_key], seen_date)
                 continue
             if len(new_series) >= max_fetch:
                 left_for_later = True  # not added to created, so a later run takes it
                 continue
-            created.add(short_key)
+            created[short_key] = seen_date
             new_series.append(row)
         if left_for_later:
             break  # stop at this page: the rows past the limit were not taken
@@ -1266,14 +1303,40 @@ def log_saved_size(message: str, size: int, growth: str) -> None:
 
 
 def log_last_run_size(next_run: dict[str, Any]) -> None:
-    """Log how many series keys lastRun stores and its serialized size, as an error above LAST_RUN_ERROR_BYTES."""
+    """Log how many series keys lastRun stores and its serialized size."""
+    demisto.info(f"NodeZero lastRun stores {len(next_run['created'])} series keys in {len(json.dumps(next_run))} bytes.")
+
+
+def trim_last_run(next_run: dict[str, Any]) -> dict[str, Any]:
+    """next_run, with the series keys of the oldest last-seen dates dropped once it is over LAST_RUN_MAX_BYTES, down to
+    LAST_RUN_TRIM_BYTES.
+
+    Each stored key is about 34 bytes, so the cap is reached at about 30,000 series. A dropped series gets a new
+    incident if NodeZero finds it again, so only keys dated before the next run's window are dropped: a series the
+    next run re-reads always keeps its key. Ties drop in key order, so a trim is repeatable.
+    """
     size = len(json.dumps(next_run))
-    log_saved_size(
-        f"NodeZero lastRun stores {len(next_run['created'])} series keys in {size} bytes.",
-        size,
-        "Series keys are kept for all time, about 20 bytes each, so lastRun keeps growing with the number of series"
-        " that get incidents.",
+    if size <= LAST_RUN_MAX_BYTES:
+        return next_run
+    window = window_start(next_run["cursor_date"])
+    created: dict[str, str] = next_run["created"]
+    droppable = sorted((day, key) for key, day in created.items() if day < window)
+    excess = size - LAST_RUN_TRIM_BYTES
+    dropped: set[str] = set()
+    for day, key in droppable:
+        if excess <= 0:
+            break
+        excess -= len(json.dumps(key)) + len(json.dumps(day)) + 4  # the key, its date, ": " and ", "
+        dropped.add(key)
+    kept = {key: day for key, day in created.items() if key not in dropped}
+    trimmed = {**next_run, "created": kept}
+    oldest = min(kept.values(), default="none")
+    demisto.info(
+        f"NodeZero lastRun was {size} bytes, over {LAST_RUN_MAX_BYTES}, so fetch dropped {len(dropped)} series keys;"
+        f" the oldest last-seen date kept is {oldest}. A series whose key was dropped gets a new incident if NodeZero"
+        " finds it again."
     )
+    return trimmed
 
 
 def fetch_incidents(
@@ -1312,7 +1375,7 @@ def fetch_incidents(
         for row in read.new_series
     ]
     next_gate = fetch_gate(marker, severities, now) if read.window_done and marker is not None else None
-    next_run = make_last_run(read.latest_date, read.page, read.created, next_gate)
+    next_run = trim_last_run(make_last_run(read.latest_date, read.page, read.created, next_gate))
     log_last_run_size(next_run)
     return incidents, next_run
 
