@@ -1,5 +1,7 @@
 Re-tests the weakness of a NodeZero Weakness incident with a NodeZero 1-Click Verify pentest, waits for the result, records it on the incident, and closes the incident when the pentest confirms the fix.
 
+The NodeZero instance's API key must belong to a NodeZero user with the Org Admin or User role who has accepted the Terms & Conditions, and 1-Click Verify must be enabled on the NodeZero account. If the verify task fails because NodeZero refuses the key, see **Troubleshooting** in the NodeZero integration README, fix the cause, and rerun the task.
+
 ## Dependencies
 
 This playbook uses the following sub-playbooks, integrations, and scripts.

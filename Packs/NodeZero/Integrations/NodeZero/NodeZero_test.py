@@ -4387,3 +4387,11 @@ def test_playbook_closes_keep_the_newest_entries(integration_context: dict[str, 
     assert NodeZero.playbook_close_of(None) is None
     integration_context["playbook_closes"] = ["not", "a", "dict"]
     assert NodeZero.playbook_close_of(series_id(3)) is None
+
+
+@pytest.mark.parametrize("nodezero_error", ["[403] You must sign the Terms & Conditions", "[403] You are not authorized"])
+def test_readme_troubleshooting_quotes_each_key_refusal(nodezero_error: str) -> None:
+    """The README's troubleshooting table quotes these errors, so a reworded message must update it too."""
+    message = str(NodeZero.verify_error(DemistoException(f"NodeZero GraphQL request failed: {nodezero_error}")))
+    quoted = message.split(" (NodeZero GraphQL request failed")[0]
+    assert f"| {quoted} |" in (INTEGRATION_DIR / "README.md").read_text()

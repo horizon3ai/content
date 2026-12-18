@@ -111,7 +111,7 @@ A weakness that comes back after it was mitigated keeps its incident: mirroring 
 
 Use **nodezero-weakness-series-verify** to re-test one weakness with a NodeZero 1-Click Verify pentest, for example after you deploy a fix. The command starts the pentest and checks it every 5 minutes until it has a result. Use **nodezero-verification-get** to read a pentest's result later.
 
-- The API key must belong to a NodeZero user with the Org Admin or User role who has accepted the Terms & Conditions, and 1-Click Verify must be enabled on the NodeZero account.
+- The API key must belong to a NodeZero user with the Org Admin or User role who has accepted the Terms & Conditions, and 1-Click Verify must be enabled on the NodeZero account. If NodeZero refuses the key, see **Troubleshooting**.
 - The result comes from the weakness series once NodeZero has processed the pentest, which can take from minutes to hours after the pentest ends: Mitigated, FoundAgain or NotConfirmed (for example, the asset wasn't reached).
 - The *NodeZero One-Click Verify Eligible* incident field shows whether NodeZero can re-test the weakness. The command refuses a series NodeZero says can't be re-tested, one that is already MITIGATED, and one that already has a 1-Click Verify queued or running, and says why.
 - The **NodeZero - 1-Click Verify** playbook runs the command on a NodeZero Weakness incident, records the result in the *NodeZero Verification Result* and *NodeZero Verification Pentest ID* fields, and closes the incident when the pentest confirms the fix.
@@ -528,3 +528,21 @@ If you encounter authentication errors, verify that:
 3. SSL certificates are valid (or "Trust any certificate" is enabled for testing).
 
 Error messages include a request ID. Give it to Horizon3.ai support to trace the request.
+
+### NodeZero refuses to start a 1-Click Verify
+
+Fetch and mirroring only read data. Starting a 1-Click Verify also needs the NodeZero user who owns the API key to be allowed to run pentests. If **nodezero-weakness-series-verify**, or the verify task of the **NodeZero - 1-Click Verify** playbook, fails with one of these errors:
+
+| **Error starts with** | **Cause** | **What to do** |
+| --- | --- | --- |
+| NodeZero refused to start a 1-Click Verify: the NodeZero user who owns the API key hasn't accepted the Terms & Conditions. Log in to the Horizon3.ai Portal as that user and accept them. | The user who generated the API key hasn't accepted the Horizon3.ai Terms & Conditions. | Log in to the Horizon3.ai Portal as that user, accept the Terms & Conditions when asked, and run the command again. |
+| NodeZero refused to start a 1-Click Verify. The API key must belong to a NodeZero user with the Org Admin or User role, and 1-Click Verify must be enabled on the NodeZero account. | NodeZero gives the same error for two causes: the user has the Read Only role, or 1-Click Verify isn't enabled on the NodeZero account. | Follow the steps below. |
+
+To find and fix the cause:
+
+1. Find the user who owns the key. An API key belongs to the user who generated it, under **Settings** > **My Settings** > **API Keys** in the Horizon3.ai Portal.
+2. Check that user's role. It must be Org Admin or User; a Read Only user can't start pentests. Ask an Org Admin to change the role, or generate a new API key as a user with one of those roles and set it as the instance's **API Key**.
+3. Log in to the Horizon3.ai Portal as that user and open a weakness whose *NodeZero One-Click Verify Eligible* field is true. If the Portal doesn't let you start a 1-Click Verify for it either, 1-Click Verify isn't enabled on your NodeZero account. Contact Horizon3.ai support to enable it.
+4. Run the command again. In the playbook, rerun the failed task. If the error remains after a role change, generate a new API key for the user and update the instance.
+
+A refusal for one weakness, for example because it is already MITIGATED or already has a 1-Click Verify queued or running, names the weakness series and the reason. Those aren't key problems; the key and the account are fine.
