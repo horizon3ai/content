@@ -246,6 +246,24 @@
                                 "index": 2,
                                 "sectionItemType": "field",
                                 "startCol": 0
+                            },
+                            {
+                                "endCol": 2,
+                                "fieldId": "nodezeroverificationresult",
+                                "height": 22,
+                                "id": "nodezero-next-nodezeroverificationresult",
+                                "index": 3,
+                                "sectionItemType": "field",
+                                "startCol": 0
+                            },
+                            {
+                                "endCol": 2,
+                                "fieldId": "nodezeroverificationpentestid",
+                                "height": 22,
+                                "id": "nodezero-next-nodezeroverificationpentestid",
+                                "index": 4,
+                                "sectionItemType": "field",
+                                "startCol": 0
                             }
                         ]
                     },

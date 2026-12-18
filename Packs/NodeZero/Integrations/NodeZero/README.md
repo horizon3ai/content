@@ -107,6 +107,7 @@ Use **nodezero-weakness-series-verify** to re-test one weakness with a NodeZero 
 - The API key must belong to a NodeZero user with the Org Admin or User role who has accepted the Terms & Conditions, and 1-Click Verify must be enabled on the NodeZero account.
 - The result comes from the weakness series once NodeZero has processed the pentest, which can take from minutes to hours after the pentest ends: Mitigated, FoundAgain or NotConfirmed (for example, the asset wasn't reached).
 - The *NodeZero One-Click Verify Eligible* incident field shows whether NodeZero can re-test the weakness. The command refuses a series NodeZero says can't be re-tested, one that is already MITIGATED, and one that already has a 1-Click Verify queued or running, and says why.
+- The **NodeZero - 1-Click Verify** playbook runs the command on a NodeZero Weakness incident, records the result in the *NodeZero Verification Result* and *NodeZero Verification Pentest ID* fields, and closes the incident when the pentest confirms the fix.
 - When NodeZero marks the series MITIGATED, incoming mirroring closes the incident (see **Incident Mirroring**). A playbook that closes the incident itself on a Mitigated result sets *playbook_closes_incident* to true, so mirroring doesn't log a second closure for the same pentest.
 
 ## Upgrading From Version 1
