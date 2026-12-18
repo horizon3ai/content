@@ -282,6 +282,16 @@ class FixedDatetime(datetime):
         return cls.current.astimezone(tz) if tz else cls.current.replace(tzinfo=None)
 
 
+def scan_inputs(fake: "FakeNodeZero", field: str = "last_seen_date") -> list[dict[str, Any]]:
+    """The mirroring scan's page inputs that filter on `field`: last_seen_date for the last-seen scan, last_mitigated_at
+    for the read of the series mitigated since the window start."""
+    return [
+        page_input
+        for page_input in fake.page_inputs("CortexXsoarWeaknessSeriesScan")
+        if page_input["filter_by_inputs"][0]["field_name"] == field
+    ]
+
+
 class FakeNodeZero:
     """The NodeZero auth and GraphQL endpoints, served through requests_mock."""
 
@@ -2010,7 +2020,7 @@ def test_fallback_get_modified_remote_data_reports_only_series_seen_after_last_u
     response = NodeZero.get_modified_remote_data_command(client, {"lastUpdate": last_update})
     assert isinstance(response, GetModifiedRemoteDataResponse)
     assert response.modified_incident_ids == [finding_path(2), finding_path(5), finding_path(8)]
-    assert fake.page_inputs("CortexXsoarWeaknessSeriesScan") == [
+    assert scan_inputs(fake) == [
         {
             "page_num": 1,
             "page_size": 100,
@@ -2022,7 +2032,7 @@ def test_fallback_get_modified_remote_data_reports_only_series_seen_after_last_u
 
 def test_fallback_get_modified_remote_data_date_filter_uses_the_utc_date(fake: FakeNodeZero, client: NodeZero.Client) -> None:
     NodeZero.get_modified_remote_data_command(client, {"lastUpdate": "2026-11-10T01:00:00+03:00"})  # 2026-11-09 22:00 UTC
-    assert fake.page_inputs("CortexXsoarWeaknessSeriesScan")[0]["filter_by_inputs"][0]["greater_than_or_equal"] == "2026-11-08"
+    assert scan_inputs(fake)[0]["filter_by_inputs"][0]["greater_than_or_equal"] == "2026-11-08"
 
 
 @pytest.mark.parametrize("last_update", [None, ""])
@@ -2037,7 +2047,7 @@ def test_fallback_get_modified_remote_data_pages(
     fake.add_series([make_series(index, "2026-11-09") for index in range(250)], with_weaknesses=False)
     response = NodeZero.get_modified_remote_data_command(client, {"lastUpdate": "2026-11-09T00:00:00Z"})
     assert response.modified_incident_ids == [finding_path(index) for index in range(250)]
-    assert [page["page_num"] for page in fake.page_inputs("CortexXsoarWeaknessSeriesScan")] == [1, 2, 3]
+    assert [page["page_num"] for page in scan_inputs(fake)] == [1, 2, 3]
     assert [level for level, _ in logs].count("error") == 0
 
 
@@ -2049,7 +2059,7 @@ def test_fallback_get_modified_remote_data_page_cap_is_logged(
     capped too."""
     fake.add_series([make_series(index, "2026-11-09") for index in range(count)], with_weaknesses=False)
     response = NodeZero.get_modified_remote_data_command(client, {"lastUpdate": "2026-11-09T00:00:00Z"})
-    assert len(fake.page_inputs("CortexXsoarWeaknessSeriesScan")) == 50
+    assert len(scan_inputs(fake)) == 50
     assert response.modified_incident_ids == [finding_path(index) for index in range(min(count, 5000))]
     message = (
         "get-modified-remote-data stopped at its 50-page limit after reading 50 pages in 0.0 seconds of series last seen"
@@ -2226,6 +2236,162 @@ def test_only_regressed_reopens(status: str) -> None:
     assert NodeZero.reopen_entries({**record, "status": "REGRESSED", "last_seen_at": None}, None) == []
 
 
+def mitigated_series(index: int, mitigated_at: str | None = "2026-11-10T09:00:00Z", **fields: Any) -> dict[str, Any]:
+    """A series a 1-Click Verify pentest marked MITIGATED. Its last_seen_date is old, so the last-seen scan misses it."""
+    return make_series(
+        index,
+        "2026-10-01",
+        status="MITIGATED",
+        last_mitigated_at=mitigated_at,
+        last_mitigated_op_id=f"op-verify-{index}",
+        **fields,
+    )
+
+
+def test_mirror_scan_reports_each_mitigation_once(
+    fake: FakeNodeZero, client: NodeZero.Client, mirror_run: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A move to MITIGATED doesn't change last_seen_at, so the scan reads the series mitigated since its window start and
+    reports each mitigation once; a later mitigation of the same series is reported again."""
+    fake.add_series(
+        [
+            mitigated_series(1),
+            mitigated_series(2, "2026-11-08T23:59:59Z"),  # before the window start
+            mitigated_series(3, None),
+            mitigated_series(4, finding_series_uuid=None),
+        ],
+        with_weaknesses=False,
+    )
+    assert mirror_scan(client) == [finding_path(1)]
+    assert mirror_run["state"]["mitigated"] == {seen_key(1): "2026-11-10T09:00:00.000Z"}
+    set_now(monkeypatch, NOW + timedelta(minutes=15))
+    assert mirror_scan(client) == []
+    fake.series[0]["last_mitigated_at"] = "2026-11-10T11:30:00Z"  # verified again
+    set_now(monkeypatch, NOW + timedelta(minutes=30))
+    assert mirror_scan(client) == [finding_path(1)]
+    assert mirror_run["state"]["mitigated"] == {seen_key(1): "2026-11-10T11:30:00.000Z"}
+
+
+def test_resumed_scan_reads_the_mitigated_series_only_when_it_completes(
+    fake: FakeNodeZero, client: NodeZero.Client, mirror_run: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(NodeZero, "MAX_MODIFIED_PAGES", 2)
+    fake.add_series([make_series(index, "2026-11-10") for index in range(250)], with_weaknesses=False)
+    fake.add_series([mitigated_series(900)], with_weaknesses=False)
+    first = mirror_scan(client)
+    assert finding_path(900) not in first
+    assert scan_inputs(fake, "last_mitigated_at") == []
+    assert finding_path(900) in mirror_scan(client)  # the resumed call completes the scan
+    assert len(scan_inputs(fake, "last_mitigated_at")) == 1
+
+
+def test_mitigated_read_page_cap_is_logged(fake: FakeNodeZero, client: NodeZero.Client, logs: list[tuple[str, str]]) -> None:
+    fake.add_series([mitigated_series(index) for index in range(5000)], with_weaknesses=False)
+    rows = NodeZero.read_mitigated_rows(client, "2026-11-09")
+    assert len(rows) == 5000
+    assert len(scan_inputs(fake, "last_mitigated_at")) == 50
+    assert (
+        "error",
+        "get-modified-remote-data stopped at its 50-page limit reading the series mitigated since 2026-11-09T00:00:00Z;"
+        " the rest are read by a later scan.",
+    ) in logs
+
+
+def test_fallback_get_modified_remote_data_reports_series_mitigated_after_last_update(
+    fake: FakeNodeZero, client: NodeZero.Client
+) -> None:
+    fake.add_series(
+        [
+            mitigated_series(1, "2026-11-10T11:00:01Z"),
+            mitigated_series(2, "2026-11-10T11:00:00Z"),  # the same instant as lastUpdate
+            mitigated_series(3, "2026-11-09T12:00:00Z"),
+            mitigated_series(4, finding_series_uuid=None),
+        ],
+        with_weaknesses=False,
+    )
+    assert mirror_scan(client) == [finding_path(1)]
+    assert scan_inputs(fake, "last_mitigated_at")[0]["filter_by_inputs"] == [
+        {"field_name": "last_mitigated_at", "greater_than_or_equal": "2026-11-09T00:00:00Z"}
+    ]
+
+
+MITIGATED_RECORD = {
+    **EXPECTED_S1_RECORD,
+    "status": "MITIGATED",
+    "last_mitigated_at": "2026-11-10T09:00:00.000Z",
+    "last_mitigated_op_id": "op-verify-1",
+}
+CLOSE_NOTES = (
+    "NodeZero reported the weakness series MITIGATED: 1-Click Verify pentest op-verify-1 confirmed the fix at"
+    " 2026-11-10T09:00:00.000Z."
+)
+
+
+def test_mitigated_series_closes_its_incident_and_logs_why(
+    fake: FakeNodeZero, client: NodeZero.Client, logs: list[tuple[str, str]]
+) -> None:
+    fake.add_series([mitigated_series(1)])
+    response = NodeZero.get_remote_data_command(client, {"id": finding_path(1), "lastUpdate": "2026-11-10T08:00:00Z"}, "In")
+    assert response.mirrored_object["status"] == "MITIGATED"
+    portal_url = response.mirrored_object["portal_url"]
+    assert portal_url
+    notes = CLOSE_NOTES
+    assert response.entries == [
+        {
+            "Type": EntryType.NOTE,
+            "Contents": {"dbotIncidentClose": True, "closeReason": "Resolved", "closeNotes": notes},
+            "ContentsFormat": EntryFormat.JSON,
+        },
+        {
+            "Type": EntryType.NOTE,
+            "Contents": f"Closed automatically. {notes} The weakness in NodeZero: {portal_url}",
+            "ContentsFormat": EntryFormat.MARKDOWN,
+        },
+    ]
+    assert ("debug", f"Closing the incident of weakness series {series_id(1)}: {notes}") in logs
+
+
+def test_closing_on_mitigated_can_be_turned_off(fake: FakeNodeZero, client: NodeZero.Client) -> None:
+    fake.add_series([mitigated_series(1)])
+    args = {"id": finding_path(1), "lastUpdate": "2026-11-10T08:00:00Z"}
+    response = NodeZero.get_remote_data_command(client, args, "In", close_mitigated=False)
+    assert response.entries == []
+    assert response.mirrored_object["status"] == "MITIGATED"  # the fields still update
+
+
+@pytest.mark.parametrize(
+    "last_update, closed",
+    [
+        ("2026-11-11T08:59:59.999Z", True),  # within MIRROR_LAG after the mitigation
+        ("2026-11-11T09:00:00Z", False),  # exactly MIRROR_LAG after it
+        (None, True),
+    ],
+)
+def test_close_compares_the_mitigation_with_last_update(last_update: str | None, closed: bool) -> None:
+    parsed = datetime.fromisoformat(last_update) if last_update else None
+    assert (NodeZero.close_entries(MITIGATED_RECORD, parsed, True) != []) is closed
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"status": "OPEN"},
+        {"status": "REGRESSED"},
+        {"status": "NO_LONGER_FOUND"},  # D15: only a 1-Click Verify pentest's MITIGATED closes
+        {"last_mitigated_at": None},
+    ],
+)
+def test_only_a_mitigated_series_with_a_mitigation_time_closes(changes: dict[str, Any]) -> None:
+    assert NodeZero.close_entries({**MITIGATED_RECORD, **changes}, None, True) == []
+
+
+def test_close_entries_without_a_pentest_id_or_a_link() -> None:
+    entries = NodeZero.close_entries({**MITIGATED_RECORD, "last_mitigated_op_id": None, "portal_url": None}, None, True)
+    notes = CLOSE_NOTES.replace("op-verify-1", "(not reported)")
+    assert entries[0]["Contents"]["closeNotes"] == notes
+    assert entries[1]["Contents"] == f"Closed automatically. {notes}"
+
+
 def test_missing_series_returns_a_non_empty_object(fake: FakeNodeZero, client: NodeZero.Client) -> None:
     gone = finding_path(404)
     response = NodeZero.get_remote_data_command(client, {"id": gone, "lastUpdate": "2026-11-01T00:00:00Z"}, "In")
@@ -2258,7 +2424,7 @@ def test_mirror_first_scan_reports_every_series_in_the_window_once(
         with_weaknesses=False,
     )
     assert mirror_scan(client) == [finding_path(2), finding_path(3), finding_path(5)]
-    assert fake.page_inputs("CortexXsoarWeaknessSeriesScan") == [
+    assert scan_inputs(fake) == [
         {
             "page_num": 1,
             "page_size": 100,
@@ -2276,7 +2442,16 @@ def test_mirror_first_scan_reports_every_series_in_the_window_once(
             seen_key(5): None,
         },
         "gate": {"marker": FIRST_DEFAULT_MARKER, "checked_at": None},
+        "mitigated": {},
     }
+    assert scan_inputs(fake, "last_mitigated_at") == [
+        {
+            "page_num": 1,
+            "page_size": 100,
+            "filter_by_inputs": [{"field_name": "last_mitigated_at", "greater_than_or_equal": "2026-11-09T00:00:00Z"}],
+            "sort_inputs": [{"order_by": "last_seen_date", "sort_order": "ASC"}, {"order_by": "uuid", "sort_order": "ASC"}],
+        }
+    ]
 
 
 def test_mirror_scan_is_throttled_for_15_minutes(
@@ -2332,7 +2507,7 @@ def test_mirror_scan_cap_resumes_without_losing_the_tail(
 ) -> None:
     fake.add_series([make_series(index, "2026-11-10") for index in range(50 * 100 + 1)], with_weaknesses=False)
     assert mirror_scan(client) == [finding_path(index) for index in range(5000)]
-    assert len(fake.page_inputs("CortexXsoarWeaknessSeriesScan")) == 50
+    assert len(scan_inputs(fake)) == 50
     state = mirror_run["state"]
     assert state["pending"] == {"page": 51, "since": "2026-11-09"}
     assert (state["scanned_at"], len(state["seen"])) == (None, 5000)
@@ -2345,7 +2520,7 @@ def test_mirror_scan_cap_resumes_without_losing_the_tail(
         fake.series[0].update(last_seen_date="2026-11-10", last_seen_at="2026-11-10T12:30:00Z", uuid="ffffffff")
     expected = [finding_path(5000), finding_path(0)] if shift else [finding_path(5000)]
     assert mirror_scan(client) == expected  # resumed at once: a pending resume isn't throttled
-    assert [page["page_num"] for page in fake.page_inputs("CortexXsoarWeaknessSeriesScan")[50:]] == [50, 51]
+    assert [page["page_num"] for page in scan_inputs(fake)[50:]] == [50, 51]
     state = mirror_run["state"]
     assert (state["pending"], state["scanned_at"]) == (None, "2026-11-10T12:00:00.000Z")
     assert len(state["seen"]) == 5001
@@ -2429,10 +2604,9 @@ def test_resumed_scan_keeps_its_window_across_midnight(
     mirror_run["state"] = {"version": 2, "scanned_at": None, "pending": {"page": 3, "since": "2026-11-09"}, "seen": {}}
     set_now(monkeypatch, datetime(2026, 11, 11, 0, 5, tzinfo=UTC))
     mirror_scan(client)
-    assert [
-        (page["page_num"], page["filter_by_inputs"][0]["greater_than_or_equal"])
-        for page in fake.page_inputs("CortexXsoarWeaknessSeriesScan")
-    ] == [(2, "2026-11-09")]
+    assert [(page["page_num"], page["filter_by_inputs"][0]["greater_than_or_equal"]) for page in scan_inputs(fake)] == [
+        (2, "2026-11-09")
+    ]
 
 
 def test_resumed_scan_prunes_seen_entries_that_left_the_window(
@@ -2453,7 +2627,7 @@ def test_resumed_scan_prunes_seen_entries_that_left_the_window(
     }
 
 
-EMPTY_STATE = {"version": 2, "scanned_at": None, "pending": None, "seen": {}, "gate": None}
+EMPTY_STATE = {"version": 2, "scanned_at": None, "pending": None, "seen": {}, "gate": None, "mitigated": {}}
 
 
 @pytest.mark.parametrize(
@@ -2473,9 +2647,16 @@ def test_unknown_mirror_state_starts_over(raw: Any) -> None:
 
 def test_mirror_state_is_repaired() -> None:
     state = NodeZero.load_mirror_state(
-        {"version": 2, "scanned_at": "soon", "pending": "x", "seen": {"a": "t", "b": None, "c": 5}}
+        {
+            "version": 2,
+            "scanned_at": "soon",
+            "pending": "x",
+            "seen": {"a": "t", "b": None, "c": 5},
+            "mitigated": {"a": "t", "b": None, "c": 5, "": "t"},
+        }
     )
-    assert state == {**EMPTY_STATE, "seen": {"a": "t", "b": None}}
+    assert state == {**EMPTY_STATE, "seen": {"a": "t", "b": None}, "mitigated": {"a": "t"}}
+    assert NodeZero.load_mirror_state({"version": 2, "mitigated": ["a"]})["mitigated"] == {}
     assert NodeZero.load_mirror_state({"version": 2, "scanned_at": 5, "seen": []}) == EMPTY_STATE
     kept = {
         "version": 2,
@@ -2483,8 +2664,11 @@ def test_mirror_state_is_repaired() -> None:
         "pending": {"page": 7, "since": "2026-11-09"},
         "seen": {},
         "gate": {"marker": SETTLED_MARKER, "checked_at": "2026-11-10T11:15:00.000Z"},
+        "mitigated": {seen_key(1): "2026-11-10T09:00:00.000Z"},
     }
     assert NodeZero.load_mirror_state(copy.deepcopy(kept)) == kept
+    pack_2_0_0 = {key: value for key, value in kept.items() if key != "mitigated"}  # its first scan reports mitigations once
+    assert NodeZero.load_mirror_state(pack_2_0_0) == {**kept, "mitigated": {}}
 
 
 @pytest.mark.parametrize(
@@ -2553,7 +2737,7 @@ def test_mirror_scan_time_budget_resumes_and_loses_nothing(
     fake.add_series([make_series(index, "2026-11-10") for index in range(1000)], with_weaknesses=False)
     fake.seconds_per_request = seconds_per_request
     reported = mirror_scan(client)
-    assert len(fake.page_inputs("CortexXsoarWeaknessSeriesScan")) == pages_per_call
+    assert len(scan_inputs(fake)) == pages_per_call
     assert mirror_run["state"]["pending"] == {"page": pages_per_call + 1, "since": "2026-11-09"}
     elapsed = seconds_per_request * pages_per_call
     assert (
@@ -3747,7 +3931,7 @@ def test_mirror_scan_skips_until_a_pentest_is_processed(
     fake.series[0]["last_seen_at"] = "2026-11-10T12:05:00Z"  # in the API, but the marker says no pentest was processed
     set_now(monkeypatch, NOW + timedelta(minutes=15))
     assert mirror_scan(client) == []
-    assert len(fake.page_inputs("CortexXsoarWeaknessSeriesScan")) == 1
+    assert len(scan_inputs(fake)) == 1
     assert (mirror_run["state"]["scanned_at"], mirror_run["state"]["gate"]) == (
         "2026-11-10T12:00:00.000Z",
         {"marker": SETTLED_MARKER, "checked_at": "2026-11-10T12:15:00.000Z"},
@@ -3775,7 +3959,7 @@ def test_mirror_scan_runs_a_day_after_the_last_one_without_a_processed_pentest(
     assert mirror_scan(client) == []  # checked, not due
     set_now(monkeypatch, NOW + timedelta(days=1))
     mirror_scan(client)
-    assert len(fake.page_inputs("CortexXsoarWeaknessSeriesScan")) == 2
+    assert len(scan_inputs(fake)) == 2
 
 
 def test_resumed_mirror_scan_continues_without_a_check(

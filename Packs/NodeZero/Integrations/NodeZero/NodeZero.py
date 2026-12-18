@@ -78,6 +78,8 @@ DEFAULT_SEVERITIES = ["CRITICAL", "HIGH"]
 LIFECYCLE_STATUSES = ["OPEN", "REGRESSED", "MITIGATED", "NO_LONGER_FOUND"]
 INCIDENT_STATUSES = ["OPEN", "REGRESSED"]  # only a series in one of these statuses creates an incident
 REGRESSED = "REGRESSED"
+MITIGATED = "MITIGATED"
+CLOSE_REASON = "Resolved"  # the Cortex XSOAR close reason of an incident closed because NodeZero reported it MITIGATED
 INCIDENT_TYPE = "NodeZero Weakness"
 MIRROR_DIRECTIONS = {"None": None, "Incoming": "In"}
 MIRROR_DIRECTION_DEFAULT = "Incoming"
@@ -1400,7 +1402,7 @@ def fetch_gate(marker: dict[str, Any] | None, severities: list[str], now: dateti
 
 
 def empty_mirror_state() -> dict[str, Any]:
-    return {"version": MIRROR_STATE_VERSION, "scanned_at": None, "pending": None, "seen": {}, "gate": None}
+    return {"version": MIRROR_STATE_VERSION, "scanned_at": None, "pending": None, "seen": {}, "gate": None, "mitigated": {}}
 
 
 def load_mirror_gate(raw: Any) -> dict[str, Any] | None:
@@ -1432,6 +1434,9 @@ def load_mirror_state(raw: Any) -> dict[str, Any]:
     scanned_at: when the last complete scan finished. pending: the page and window start of a scan that stopped early
     (at MAX_MODIFIED_PAGES or MIRROR_SCAN_BUDGET_SECONDS), or None. seen: the series key (created_key) and
     last_seen_at of each series read, to report only the series that are new or changed. gate: see load_mirror_gate.
+    mitigated: the series key and last_mitigated_at of each series the last complete scan found mitigated since its
+    window start, to report a mitigation once. A pack 2.0.0 state has none, so its first scan reports the series
+    mitigated since yesterday once.
     """
     raw = raw if isinstance(raw, dict) else {}
     if raw.get("version") != MIRROR_STATE_VERSION:
@@ -1448,7 +1453,15 @@ def load_mirror_state(raw: Any) -> dict[str, Any]:
             else {}
         ),
         "gate": load_mirror_gate(raw.get("gate")),
+        "mitigated": text_dict(raw.get("mitigated")),
     }
+
+
+def text_dict(raw: Any) -> dict[str, str]:
+    """The entries of a dict whose keys and values are non-empty strings; {} for anything else."""
+    if not isinstance(raw, dict):
+        return {}
+    return {key: value for key, value in raw.items() if isinstance(key, str) and key and isinstance(value, str) and value}
 
 
 def scan_is_recent(state: dict[str, Any], now: datetime) -> bool:
@@ -1522,6 +1535,45 @@ def read_scan_pages(client: Client, since: str, start_page: int, min_pages: int)
         page_num += 1
 
 
+def read_mitigated_rows(client: Client, since: str) -> list[dict[str, Any]]:
+    """The series mitigated since the start of the day `since` (UTC), up to MAX_MODIFIED_PAGES pages.
+
+    A move to MITIGATED doesn't change last_seen_at, so the last-seen scan never sees it; this reads by
+    last_mitigated_at instead. Only a 1-Click Verify pentest marks a series MITIGATED, so there are few such rows.
+    Stopping at the page limit is logged as an error; the series not read are reported by a later scan while they are
+    still inside its window.
+    """
+    rows: list[dict[str, Any]] = []
+    since_time = f"{since}T00:00:00Z"
+    for page_num in range(1, MAX_MODIFIED_PAGES + 1):
+        page_input = series_page_input(page_num, [{"field_name": "last_mitigated_at", "greater_than_or_equal": since_time}])
+        page = client.get_series_scan_page(page_input)
+        rows.extend(page)
+        if len(page) < PAGE_SIZE:
+            return rows
+    demisto.error(
+        f"get-modified-remote-data stopped at its {MAX_MODIFIED_PAGES}-page limit reading the series mitigated since"
+        f" {since_time}; the rest are read by a later scan."
+    )
+    return rows
+
+
+def report_mitigated(rows: list[dict[str, Any]], previous: dict[str, str], reported: dict[str, dict[str, Any]]) -> dict[str, str]:
+    """Add to `reported` each mitigated row whose last_mitigated_at isn't the one the last complete scan saw, and return
+    the mitigated entries to save."""
+    mitigated: dict[str, str] = {}
+    for row in rows:
+        finding_series_uuid = as_text(row.get("finding_series_uuid"))
+        mitigated_at = to_iso_utc(row.get("last_mitigated_at"))
+        if finding_series_uuid is None or mitigated_at is None:
+            continue
+        key = created_key(weakness_series_id(finding_series_uuid))
+        if previous.get(key) != mitigated_at:
+            reported[finding_series_uuid] = row
+        mitigated[key] = mitigated_at
+    return mitigated
+
+
 def log_scan(since: str, read: ScanRead, resumed: bool, reported: int, state: dict[str, Any]) -> None:
     """One info line per scan call, and an error when the saved state is over LAST_RUN_ERROR_BYTES."""
     size = len(json.dumps(state))
@@ -1547,6 +1599,9 @@ def scan_modified_series(
     When read_scan_pages stops early, the state keeps the scan pending: the next call resumes one page before the first
     page not read (rows can move back a page in between, as in fetch), with the same window. Both ways the next state
     keeps state["gate"], which gate_mirror_scan set to the marker read when the scan started.
+
+    The call that completes the scan also reads the series mitigated since the window start (read_mitigated_rows) and
+    reports each new mitigation, so get-remote-data can close its incident.
     """
     pending = state["pending"]
     since = pending["since"] if pending else to_api_date(now.date() - MIRROR_SCAN_LOOKBACK)
@@ -1567,7 +1622,14 @@ def scan_modified_series(
         next_state = {**state, "pending": {"page": read.next_page, "since": since}, "seen": {**previous, **seen_now}}
     else:
         seen = prune_seen({**previous, **seen_now}, parse_date(since) or now.date()) if pending else seen_now
-        next_state = {**empty_mirror_state(), "scanned_at": to_iso_utc(now.isoformat()), "seen": seen, "gate": state["gate"]}
+        mitigated = report_mitigated(read_mitigated_rows(client, since), state["mitigated"], reported)
+        next_state = {
+            **empty_mirror_state(),
+            "scanned_at": to_iso_utc(now.isoformat()),
+            "seen": seen,
+            "gate": state["gate"],
+            "mitigated": mitigated,
+        }
     log_scan(since, read, pending is not None, len(reported), next_state)
     return reported, next_state
 
@@ -1581,11 +1643,16 @@ def modified_since_last_update(client: Client, last_update: datetime) -> list[st
         " seen after lastUpdate. A series that reaches the API after lastUpdate with an earlier last-seen time is missed."
     )
     after = as_naive_utc(last_update)
-    read = read_scan_pages(client, to_api_date(after.date() - timedelta(days=1)), 1, min_pages=1)
+    since = to_api_date(after.date() - timedelta(days=1))
+    read = read_scan_pages(client, since, 1, min_pages=1)
     keys: list[str] = []
     for row in read.rows:
         key, seen = as_text(row.get("finding_series_uuid")), parse_api_time(row.get("last_seen_at"))
         if key and (seen is None or seen > after):
+            keys.append(key)
+    for row in read_mitigated_rows(client, since):
+        key, mitigated = as_text(row.get("finding_series_uuid")), parse_api_time(row.get("last_mitigated_at"))
+        if key and mitigated is not None and mitigated > after:
             keys.append(key)
     return unique(keys)
 
@@ -1694,9 +1761,9 @@ def get_modified_remote_data_command(client: Client, args: dict[str, Any]) -> Ge
     changes only when a pentest is processed. Each scan call caches the rows it reports for get-remote-data
     (update_mirror_cache), and a check that skips the scan drops expired cache entries.
 
-    Before Cortex XSOAR 6.6 there is no mirror run state, and this reports the series last seen after lastUpdate.
-    A move to MITIGATED or NO_LONGER_FOUND doesn't change last_seen_at, so such a change reaches the incident only
-    when the series is next re-detected.
+    Before Cortex XSOAR 6.6 there is no mirror run state, and this reports the series last seen or mitigated after
+    lastUpdate. A move to MITIGATED is read by its own date (read_mitigated_rows); a move to NO_LONGER_FOUND changes no
+    date the API filters on, so it reaches the incident only when the series is next re-detected.
     """
     last_update = parse_time(GetModifiedRemoteDataArgs(args).last_update, "", "lastUpdate")
     try:
@@ -1756,8 +1823,45 @@ def reopen_entries(record: dict[str, Any], last_update: datetime | None) -> list
     ]
 
 
-def get_remote_data_command(client: Client, args: dict[str, Any], mirror_direction: str | None) -> GetRemoteDataResponse:
-    """The current state of one series, for incoming mirroring, with a reopen entry when it has regressed.
+def close_entries(record: dict[str, Any], last_update: datetime | None, close_mitigated: bool) -> list[dict[str, Any]]:
+    """Entries that close the incident and log why, when close_mitigated is set and the series is MITIGATED with a
+    last_mitigated_at after the incident's last update minus MIRROR_LAG (as in reopen_entries).
+
+    Only a 1-Click Verify pentest marks a series MITIGATED (NO_LONGER_FOUND never closes, D15). The close notes and
+    the War Room entry name that pentest and when it confirmed the fix. NodeZero gives no link to a pentest, so the
+    entry links the weakness, as NodeZero provides it.
+    """
+    mitigated = parse_api_time(record.get("last_mitigated_at"))
+    if not close_mitigated or record.get("status") != MITIGATED or mitigated is None:
+        return []
+    if last_update is not None and mitigated <= as_naive_utc(last_update) - MIRROR_LAG:
+        return []
+    pentest = record.get("last_mitigated_op_id") or "(not reported)"
+    notes = (
+        f"NodeZero reported the weakness series MITIGATED: 1-Click Verify pentest {pentest} confirmed the fix at"
+        f" {record['last_mitigated_at']}."
+    )
+    demisto.debug(f"Closing the incident of weakness series {record.get('weakness_series_id')}: {notes}")
+    link = f" The weakness in NodeZero: {record['portal_url']}" if record.get("portal_url") else ""
+    return [
+        {
+            "Type": EntryType.NOTE,
+            "Contents": {"dbotIncidentClose": True, "closeReason": CLOSE_REASON, "closeNotes": notes},
+            "ContentsFormat": EntryFormat.JSON,
+        },
+        {
+            "Type": EntryType.NOTE,
+            "Contents": f"Closed automatically. {notes}{link}",
+            "ContentsFormat": EntryFormat.MARKDOWN,
+        },
+    ]
+
+
+def get_remote_data_command(
+    client: Client, args: dict[str, Any], mirror_direction: str | None, close_mitigated: bool = True
+) -> GetRemoteDataResponse:
+    """The current state of one series, for incoming mirroring, with a reopen entry when it has regressed, and close
+    entries when NodeZero reports it mitigated (close_entries).
 
     The mirrored object is the fetch-time rawJSON of the series, built the same way, so the mapper maps the same
     values. When the latest weakness can't be read, its detail keys (WEAKNESS_DETAIL_KEYS) are left out, so the incident
@@ -1767,7 +1871,7 @@ def get_remote_data_command(client: Client, args: dict[str, Any], mirror_directi
     # The mirror ID is finding_series_uuid exactly as fetched. It isn't trimmed: the Weakness Series ID hashes it as it is.
     key = str(remote_args.remote_incident_id)
     try:
-        return remote_series_data(client, key, remote_args.last_update, mirror_direction)
+        return remote_series_data(client, key, remote_args.last_update, mirror_direction, close_mitigated)
     except Exception as error:
         raise DemistoException(f"get-remote-data failed for weakness series {key}: {error}") from error
 
@@ -1786,7 +1890,9 @@ def remote_series_row(client: Client, key: str) -> dict[str, Any] | None:
     return rows[0] if rows else None
 
 
-def remote_series_data(client: Client, key: str, last_update_arg: Any, mirror_direction: str | None) -> GetRemoteDataResponse:
+def remote_series_data(
+    client: Client, key: str, last_update_arg: Any, mirror_direction: str | None, close_mitigated: bool = True
+) -> GetRemoteDataResponse:
     """The body of get-remote-data for the series whose finding_series_uuid (the incident's mirror ID) is `key`."""
     series = remote_series_row(client, key)
     extras = incident_extras(mirror_direction)
@@ -1798,7 +1904,7 @@ def remote_series_data(client: Client, key: str, last_update_arg: Any, mirror_di
     weakness = client.get_weaknesses({weakness_uuid: [weakness_series_id(key)]}).get(weakness_uuid) if weakness_uuid else None
     record = build_series_record(series, weakness)
     last_update = arg_to_datetime(last_update_arg) if last_update_arg else None
-    entries = reopen_entries(record, last_update)
+    entries = reopen_entries(record, last_update) + close_entries(record, last_update, close_mitigated)
     if weakness is None:
         record = {name: value for name, value in record.items() if name not in WEAKNESS_DETAIL_KEYS}
     return GetRemoteDataResponse(mirrored_object={**record, **extras}, entries=entries)
@@ -1906,7 +2012,8 @@ def main() -> None:  # pragma: no cover - wiring only; each branch is tested thr
             return_results(get_modified_remote_data_command(client, args))
         elif command == "get-remote-data":
             mirror_direction = parse_mirror_direction(params.get("mirror_direction"))
-            return_results(get_remote_data_command(client, args, mirror_direction))
+            close_mitigated = argToBoolean(params.get("close_mitigated", True))
+            return_results(get_remote_data_command(client, args, mirror_direction, close_mitigated))
         elif command == "nodezero-weakness-series-fetch":
             return_results(weakness_series_fetch_command(client, args, parse_severities(params.get("severity"))))
         elif command == "nodezero-get-weaknesses":

@@ -8,7 +8,7 @@ This pack fetches NodeZero weakness series into Cortex as incidents for triage a
 
 - Creates one incident per weakness on an asset, regardless of how many pentests find it.
 - Lets you choose which severities create incidents (CRITICAL and HIGH by default).
-- Keeps each incident up to date with incoming mirroring (Cortex XSOAR only): last seen, pentest count, lifecycle status and severity. An incident whose weakness regresses is reopened.
+- Keeps each incident up to date with incoming mirroring (Cortex XSOAR only): last seen, pentest count, lifecycle status and severity. An incident whose weakness regresses is reopened, and one whose fix a 1-Click Verify pentest confirms is closed.
 - Enriches each incident with actionable context: the proof NodeZero collected, downstream impacts and attack paths, context score, remediation guidance, CISA KEV and ransomware use, and a link to the weakness in NodeZero.
 - Fetches weaknesses without a CVE too, identified by their NodeZero ID.
 

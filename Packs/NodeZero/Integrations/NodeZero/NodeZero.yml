@@ -94,7 +94,17 @@ configuration:
   hidden:
   - marketplacev2
   - platform
-description: Fetches NodeZero weakness series as incidents, one incident per weakness on an asset across pentests. Each incident is updated when NodeZero finds the weakness again, and reopened if it regresses.
+- display: Close mirrored incidents when NodeZero reports the weakness mitigated
+  name: close_mitigated
+  type: 8
+  defaultvalue: 'true'
+  required: false
+  additionalinfo: When a 1-Click Verify pentest confirms a fix and NodeZero marks the weakness series MITIGATED, incoming mirroring closes its incident and logs the pentest in the War Room. Needs Incoming mirroring. Cortex XSOAR only parameter.
+  section: Collect
+  hidden:
+  - marketplacev2
+  - platform
+description: Fetches NodeZero weakness series as incidents, one incident per weakness on an asset across pentests. Each incident is updated when NodeZero finds the weakness again, reopened if it regresses, and closed when a 1-Click Verify pentest confirms the fix.
 display: NodeZero
 name: NodeZero
 script:

@@ -1,4 +1,4 @@
-Fetches [NodeZero](https://www.horizon3.ai/nodezero/) weakness series as incidents. A weakness series is one weakness on one asset, tracked across every pentest that finds it, as shown in the NodeZero Remediation Hub. Each series becomes one incident, which is updated when later pentests find the weakness again and reopened if it regresses.
+Fetches [NodeZero](https://www.horizon3.ai/nodezero/) weakness series as incidents. A weakness series is one weakness on one asset, tracked across every pentest that finds it, as shown in the NodeZero Remediation Hub. Each series becomes one incident, which is updated when later pentests find the weakness again, reopened if it regresses, and closed when a 1-Click Verify pentest confirms the fix.
 
 ## Configure NodeZero in Cortex
 
@@ -19,6 +19,7 @@ Fetches [NodeZero](https://www.horizon3.ai/nodezero/) weakness series as inciden
 | First fetch time | How far back the first fetch reads, by when NodeZero last found the weakness. Default is 7 days. | False |
 | Incidents Fetch Interval | How often to fetch new incidents, in minutes. Default is 30. | False |
 | Incident Mirroring Direction | The direction of incident mirroring. Incoming keeps each incident up to date with its weakness series. None stops updates. Default is Incoming. Any other value fails the test and the fetch. Cortex XSOAR only. | False |
+| Close mirrored incidents when NodeZero reports the weakness mitigated | When a 1-Click Verify pentest confirms a fix and NodeZero marks the weakness series MITIGATED, incoming mirroring closes its incident and logs the pentest in the War Room. Needs Incoming mirroring. Default is selected. Cortex XSOAR only. | False |
 
 4. Click **Test** to validate the URL, the API key and the connection.
 
@@ -77,9 +78,9 @@ The proof, context score, remediation and portal link describe the most recent p
 
 You can enable incoming mirroring between Cortex XSOAR incidents and NodeZero weakness series (available from Cortex XSOAR version 6.1.0). Mirroring is on by default.
 
-When NodeZero finds the weakness again, the incident's fields are updated: last seen, pentest count, lifecycle status, severity, proof, impacts and remediation. When a series becomes REGRESSED (NodeZero found it again after it was mitigated), the incident is reopened, even if it was closed, and a note is added.
+When NodeZero finds the weakness again, the incident's fields are updated: last seen, pentest count, lifecycle status, severity, proof, impacts and remediation. When a series becomes REGRESSED (NodeZero found it again after it was mitigated), the incident is reopened, even if it was closed, and a note is added. When a 1-Click Verify pentest confirms the fix and NodeZero marks the series MITIGATED, the incident is closed with the reason Resolved, and a note names the pentest and when it confirmed the fix.
 
-- Updates follow re-detection. A series that becomes MITIGATED or NO_LONGER_FOUND isn't found again, so its incident keeps its last status until NodeZero finds the weakness again. The incident isn't closed.
+- Updates follow re-detection, plus each check reads the series NodeZero marked MITIGATED since the start of the previous day. A series that becomes NO_LONGER_FOUND isn't found again, so its incident keeps its last status until NodeZero finds the weakness again, and isn't closed.
 - If NodeZero can't return the latest weakness detail (proof, remediation, portal link, host name), the lookup is retried once. If it still fails, a fetched incident is created without it, an error is logged naming the weakness series, and mirroring fills it in later. A failed lookup never clears fields the incident already has.
 - A field you edit by hand in Cortex XSOAR is no longer updated by mirroring.
 - The integration checks NodeZero for found-again weaknesses at most every 15 minutes, so an incident updates within about 15 minutes plus the Cortex XSOAR mirroring interval.
@@ -87,6 +88,7 @@ When NodeZero finds the weakness again, the incident's fields are updated: last 
 - Each check keeps the weakness series it reports in the instance's integration context for 15 minutes, up to 1 MiB, so updating an incident reads only its latest weakness detail from NodeZero. A series that isn't kept is read from NodeZero.
 - Weaknesses change only when NodeZero processes a pentest. Each check, and each fetch, first asks NodeZero which pentests it has processed, and reads the weakness series only when a pentest was processed since the last read, and at least once a day. If a processed pentest is ever missed, the daily read picks up its changes, up to a day late. If that question fails, for example because the API key can't read pentests, the weakness series are read anyway.
 - A REGRESSED series reopens its incident when NodeZero found it within a day before the incident's last update.
+- A MITIGATED series closes its incident when NodeZero marked it mitigated within a day before the incident's last update, so an incident you reopen by hand isn't closed again by the same mitigation.
 - On Cortex XSOAR versions before 6.6, a re-detection that reaches the NodeZero API after the incident's last update can be missed until NodeZero finds the weakness again.
 - Mirroring isn't available on Cortex XSIAM or the Cortex Platform.
 
@@ -94,6 +96,7 @@ To configure mirroring:
 
 1. Enable *Fetching incidents* in your instance configuration.
 2. In **Incident Mirroring Direction**, select **Incoming** (the default).
+3. To close incidents when a 1-Click Verify pentest confirms the fix, keep **Close mirrored incidents when NodeZero reports the weakness mitigated** selected (the default).
 
 Newly fetched incidents are mirrored in the chosen direction. Changing the direction doesn't affect incidents that already exist.
 
@@ -369,7 +372,7 @@ Deprecated. Use nodezero-weakness-series-fetch instead. Retrieves HIGH and CRITI
 ## Known Limitations
 
 - The Weakness Series ID stays the same across pentests, but changes if NodeZero re-identifies the affected asset. The weakness then gets a new incident. For some weaknesses, including web application, cloud, directory and domain findings, it can also change when NodeZero rebuilds the account's weakness history.
-- The NodeZero API has no status-change time, so a move to MITIGATED or NO_LONGER_FOUND doesn't reach the incident. The incident keeps its last status until NodeZero finds the weakness again.
+- The NodeZero API has no status-change time for NO_LONGER_FOUND, so that move doesn't reach the incident. The incident keeps its last status until NodeZero finds the weakness again. A move to MITIGATED does reach it (see **Incident Mirroring**).
 - The integration remembers each series it has created an incident for, with the date NodeZero last found it, about 34 bytes each. When this fetch state passes 1 MB (about 30,000 series), the integration forgets the series NodeZero hasn't found for the longest time, until the state is under 900 KB. If NodeZero finds one of those series again, it gets a new incident. Series that the next fetch reads are never forgotten.
 
 ## Troubleshooting
