@@ -100,6 +100,13 @@ To configure mirroring:
 
 Newly fetched incidents are mirrored in the chosen direction. Changing the direction doesn't affect incidents that already exist.
 
+### Finding and routing regressions
+
+A weakness that comes back after it was mitigated keeps its incident: mirroring reopens it, sets *NodeZero Lifecycle Status* to REGRESSED, and adds a note. Its history stays on one incident.
+
+- To find regressions, search for `nodezerolifecyclestatus:REGRESSED`, or add *NodeZero Lifecycle Status* as an incidents table column or a dashboard widget filter.
+- To route them, for example to the team that fixed the weakness, run a job whose playbook searches for active incidents with `nodezerolifecyclestatus:REGRESSED` and assigns or escalates them. A reopened incident doesn't rerun its playbook by itself.
+
 ## 1-Click Verify
 
 Use **nodezero-weakness-series-verify** to re-test one weakness with a NodeZero 1-Click Verify pentest, for example after you deploy a fix. The command starts the pentest and checks it every 5 minutes until it has a result. Use **nodezero-verification-get** to read a pentest's result later.
