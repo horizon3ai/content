@@ -100,6 +100,15 @@ To configure mirroring:
 
 Newly fetched incidents are mirrored in the chosen direction. Changing the direction doesn't affect incidents that already exist.
 
+## 1-Click Verify
+
+Use **nodezero-weakness-series-verify** to re-test one weakness with a NodeZero 1-Click Verify pentest, for example after you deploy a fix. The command starts the pentest and checks it every 5 minutes until it has a result. Use **nodezero-verification-get** to read a pentest's result later.
+
+- The API key must belong to a NodeZero user with the Org Admin or User role who has accepted the Terms & Conditions, and 1-Click Verify must be enabled on the NodeZero account.
+- The result comes from the weakness series once NodeZero has processed the pentest, which can take from minutes to hours after the pentest ends: Mitigated, FoundAgain or NotConfirmed (for example, the asset wasn't reached).
+- The *NodeZero One-Click Verify Eligible* incident field shows whether NodeZero can re-test the weakness. The command refuses a series NodeZero says can't be re-tested, one that is already MITIGATED, and one that already has a 1-Click Verify queued or running, and says why.
+- When NodeZero marks the series MITIGATED, incoming mirroring closes the incident (see **Incident Mirroring**). A playbook that closes the incident itself on a Mitigated result sets *playbook_closes_incident* to true, so mirroring doesn't log a second closure for the same pentest.
+
 ## Upgrading From Version 1
 
 Version 1 created one incident per weakness in each pentest. Version 2 creates one incident per weakness series.
@@ -271,6 +280,133 @@ Returns NodeZero weakness series (the account-wide view of each weakness on an a
 >|---|---|---|---|---|---|---|---|
 >| ec1567267ef50e14df6766f8e0b99950 | CVE-2021-44228 on dc01.corp.example.com | CRITICAL | OPEN | 3 | 2026-11-03T09:30:00.000Z | CVE-2021-44228 | dc01.corp.example.com (192.0.2.8) |
 >| 9113c1e30d2f9e06d20295c028c53ef6 | Default Credentials on Web Application on app.example.com | HIGH | REGRESSED | 2 | 2026-11-04T23:59:59.999Z | H3-2026-0040 | https://app.example.com |
+
+### nodezero-weakness-series-verify
+
+***
+Starts a NodeZero 1-Click Verify pentest that re-tests one weakness series, and by default checks it until it has a result. The API key must belong to a NodeZero user with the Org Admin or User role who has accepted the Terms & Conditions, and 1-Click Verify must be enabled on the NodeZero account. Refuses a series that is already MITIGATED, one NodeZero says can't be re-tested, and one that already has a 1-Click Verify queued or running.
+
+#### Base Command
+
+`nodezero-weakness-series-verify`
+
+#### Input
+
+| **Argument Name** | **Description** | **Required** |
+| --- | --- | --- |
+| finding_series_uuid | The finding_series_uuid of the weakness series to re-test: the incident's mirror ID (dbotMirrorId) or NodeZero.WeaknessSeries.FindingSeriesUuid. | Required |
+| polling | Whether to check the pentest until it has a result. Choose false to only start it, then use nodezero-verification-get. Possible values are: true, false. Default is true. | Optional |
+| interval_in_seconds | How often to check the pentest, in seconds. Default is 300. | Optional |
+| timeout_in_seconds | How long to keep checking, in seconds. The pentest waits for its runner, runs, and is then processed by NodeZero, which can take hours. After the timeout, use nodezero-verification-get with the pentest ID. Default is 86400. | Optional |
+| playbook_closes_incident | Set to true when the calling playbook closes the incident on a Mitigated result, so incoming mirroring doesn't also close it and log a second note for the same pentest. The NodeZero - 1-Click Verify playbook sets it. Possible values are: true, false. Default is false. | Optional |
+
+#### Context Output
+
+| **Path** | **Type** | **Description** |
+| --- | --- | --- |
+| NodeZero.Verification.PentestId | String | The ID of the 1-Click Verify pentest. |
+| NodeZero.Verification.State | String | The pentest's state in NodeZero, for example scheduled, running, processing, done or error. |
+| NodeZero.Verification.ScheduledAt | Date | When the pentest was scheduled, in ISO 8601 UTC format (for example, 2026-01-15T12:34:56.789Z). |
+| NodeZero.Verification.CompletedAt | Date | When the pentest finished, in ISO 8601 UTC format (for example, 2026-01-15T12:34:56.789Z). |
+| NodeZero.Verification.Processed | Boolean | Whether NodeZero has processed the pentest into weakness series, so the result is final. |
+| NodeZero.Verification.PortalUrl | String | The link to the pentest in the Horizon3.ai Portal. |
+| NodeZero.Verification.FindingSeriesUuid | String | The finding_series_uuid of the re-tested weakness series. |
+| NodeZero.Verification.WeaknessSeriesId | String | The Weakness Series ID of the re-tested weakness series. |
+| NodeZero.Verification.Result | String | The result for the weakness series: Mitigated (the pentest confirmed the fix), FoundAgain (the pentest found the weakness again), NotConfirmed (NodeZero processed the pentest without either, for example because the asset wasn't reached, or the pentest failed), or Pending (no result yet). |
+
+#### Command example
+
+```!nodezero-weakness-series-verify finding_series_uuid="00000000-0000-4000-8000-0000000000a1/HostTab/00000000-0000-4000-8000-0000000000b1/ServiceTab/tcp/443/FindingEvidenceEdgeTab/CVE-2021-44228"```
+
+#### Context Example
+
+```json
+{
+    "NodeZero": {
+        "Verification": {
+            "PentestId": "0b000000-0006-4000-8000-000000000006",
+            "State": "done",
+            "ScheduledAt": "2026-11-10T12:00:00.000Z",
+            "CompletedAt": "2026-11-10T12:41:07.000Z",
+            "Processed": true,
+            "PortalUrl": "https://portal.example.com/pentests/0b000000-0006-4000-8000-000000000006",
+            "FindingSeriesUuid": "00000000-0000-4000-8000-0000000000a1/HostTab/00000000-0000-4000-8000-0000000000b1/ServiceTab/tcp/443/FindingEvidenceEdgeTab/CVE-2021-44228",
+            "WeaknessSeriesId": "ec1567267ef50e14df6766f8e0b99950",
+            "Result": "Mitigated"
+        }
+    }
+}
+```
+
+#### Human Readable Output
+
+>### NodeZero 1-Click Verify
+>
+>|Pentest Id|Weakness Series Id|Result|State|Scheduled At|Completed At|Processed|
+>|---|---|---|---|---|---|---|
+>| 0b000000-0006-4000-8000-000000000006 | ec1567267ef50e14df6766f8e0b99950 | Mitigated | done | 2026-11-10T12:00:00.000Z | 2026-11-10T12:41:07.000Z | true |
+
+### nodezero-verification-get
+
+***
+Returns a NodeZero 1-Click Verify pentest's state and, for a weakness series, its result.
+
+#### Base Command
+
+`nodezero-verification-get`
+
+#### Input
+
+| **Argument Name** | **Description** | **Required** |
+| --- | --- | --- |
+| pentest_id | The ID of the 1-Click Verify pentest (NodeZero.Verification.PentestId). | Required |
+| finding_series_uuid | The finding_series_uuid of a weakness series the pentest re-tests, to return its result: the incident's mirror ID (dbotMirrorId) or NodeZero.WeaknessSeries.FindingSeriesUuid. | Optional |
+
+#### Context Output
+
+| **Path** | **Type** | **Description** |
+| --- | --- | --- |
+| NodeZero.Verification.PentestId | String | The ID of the 1-Click Verify pentest. |
+| NodeZero.Verification.State | String | The pentest's state in NodeZero, for example scheduled, running, processing, done or error. |
+| NodeZero.Verification.ScheduledAt | Date | When the pentest was scheduled, in ISO 8601 UTC format (for example, 2026-01-15T12:34:56.789Z). |
+| NodeZero.Verification.CompletedAt | Date | When the pentest finished, in ISO 8601 UTC format (for example, 2026-01-15T12:34:56.789Z). |
+| NodeZero.Verification.Processed | Boolean | Whether NodeZero has processed the pentest into weakness series, so the result is final. |
+| NodeZero.Verification.PortalUrl | String | The link to the pentest in the Horizon3.ai Portal. |
+| NodeZero.Verification.FindingSeriesUuid | String | The finding_series_uuid of the re-tested weakness series. |
+| NodeZero.Verification.WeaknessSeriesId | String | The Weakness Series ID of the re-tested weakness series. |
+| NodeZero.Verification.Result | String | The result for the weakness series: Mitigated (the pentest confirmed the fix), FoundAgain (the pentest found the weakness again), NotConfirmed (NodeZero processed the pentest without either, for example because the asset wasn't reached, or the pentest failed), or Pending (no result yet). |
+
+#### Command example
+
+```!nodezero-verification-get pentest_id=0b000000-0006-4000-8000-000000000006 finding_series_uuid="00000000-0000-4000-8000-0000000000a1/HostTab/00000000-0000-4000-8000-0000000000b1/ServiceTab/tcp/443/FindingEvidenceEdgeTab/CVE-2021-44228"```
+
+#### Context Example
+
+```json
+{
+    "NodeZero": {
+        "Verification": {
+            "PentestId": "0b000000-0006-4000-8000-000000000006",
+            "State": "done",
+            "ScheduledAt": "2026-11-10T12:00:00.000Z",
+            "CompletedAt": "2026-11-10T12:41:07.000Z",
+            "Processed": true,
+            "PortalUrl": "https://portal.example.com/pentests/0b000000-0006-4000-8000-000000000006",
+            "FindingSeriesUuid": "00000000-0000-4000-8000-0000000000a1/HostTab/00000000-0000-4000-8000-0000000000b1/ServiceTab/tcp/443/FindingEvidenceEdgeTab/CVE-2021-44228",
+            "WeaknessSeriesId": "ec1567267ef50e14df6766f8e0b99950",
+            "Result": "Mitigated"
+        }
+    }
+}
+```
+
+#### Human Readable Output
+
+>### NodeZero 1-Click Verify
+>
+>|Pentest Id|Weakness Series Id|Result|State|Scheduled At|Completed At|Processed|
+>|---|---|---|---|---|---|---|
+>| 0b000000-0006-4000-8000-000000000006 | ec1567267ef50e14df6766f8e0b99950 | Mitigated | done | 2026-11-10T12:00:00.000Z | 2026-11-10T12:41:07.000Z | true |
 
 ### nodezero-get-weaknesses
 

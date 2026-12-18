@@ -80,6 +80,22 @@ INCIDENT_STATUSES = ["OPEN", "REGRESSED"]  # only a series in one of these statu
 REGRESSED = "REGRESSED"
 MITIGATED = "MITIGATED"
 CLOSE_REASON = "Resolved"  # the Cortex XSOAR close reason of an incident closed because NodeZero reported it MITIGATED
+VERIFY_COMMAND = "nodezero-weakness-series-verify"
+DEFAULT_VERIFY_INTERVAL_SECONDS = 300
+DEFAULT_VERIFY_TIMEOUT_SECONDS = 24 * 60 * 60  # a verify pentest waits for its runner, runs, then NodeZero processes it
+# The result of a 1-Click Verify for one weakness series, read from NodeZero's public series fields once NodeZero has
+# processed the verify pentest (see verification_result).
+VERIFY_PENDING = "Pending"
+VERIFY_MITIGATED = "Mitigated"
+VERIFY_FOUND_AGAIN = "FoundAgain"
+VERIFY_NOT_CONFIRMED = "NotConfirmed"
+FAILED_PENTEST_STATE = "error"  # the portal_op_state of a pentest that failed, which NodeZero may never process
+# The integration context key of {series key: verify pentest ID} for the incidents a playbook closes itself on a Mitigated
+# result, so incoming mirroring doesn't close them again for the same pentest (see note_playbook_close).
+PLAYBOOK_CLOSES_CONTEXT_KEY = "playbook_closes"
+MAX_PLAYBOOK_CLOSES = 1000  # the oldest entries are dropped past this; a dropped entry only means a second close note
+TERMS_ERROR_TEXT = "Terms & Conditions"  # in NodeZero's error when the key's user hasn't accepted them
+NOT_AUTHORIZED_ERROR_TEXT = "You are not authorized"  # NodeZero's error for a missing role or a disabled feature alike
 INCIDENT_TYPE = "NodeZero Weakness"
 MIRROR_DIRECTIONS = {"None": None, "Incoming": "In"}
 MIRROR_DIRECTION_DEFAULT = "Incoming"
@@ -127,6 +143,7 @@ SERIES_COMMAND_KEYS = [
     "target_ipv4_addresses",
     "target_ipv6_addresses",
 ]
+VERIFICATION_TABLE_HEADERS = ["PentestId", "WeaknessSeriesId", "Result", "State", "ScheduledAt", "CompletedAt", "Processed"]
 SERIES_TABLE_HEADERS = [
     "WeaknessSeriesId",
     "Name",
@@ -194,6 +211,49 @@ SERIES_PAGE_QUERY = series_page_query("CortexXsoarWeaknessSeriesPage")
 # scan reported from the mirroring cache instead of reading each series again (see update_mirror_cache). Its own
 # operation name is deliberate: it tells NodeZero's request logs the scan apart from fetch and get-remote-data lookups.
 SERIES_SCAN_QUERY = series_page_query("CortexXsoarWeaknessSeriesScan")
+
+# Starts a 1-Click Verify pentest for weakness series. skip_if_active_or_queued makes NodeZero refuse a series that
+# already has one queued or running, naming it in failures, so a retried request never starts a second pentest.
+SCHEDULE_VERIFY_MUTATION = """
+mutation CortexXsoarScheduleVerify($input: ScheduleWeaknessSeries1CVOpsInput!) {
+  schedule_weakness_series_1cv_ops(input: $input) {
+    ops_count
+    ops {
+      op {
+        op_id
+        portal_op_state
+        scheduled_at
+        completed_at
+        etl_completed_at
+        canceled_at
+        portal_url
+      }
+    }
+    failures {
+      reason
+      for_weakness_series_uuids
+    }
+  }
+}
+"""
+
+# A verify pentest's state, and the pentests NodeZero hasn't processed into weakness series yet.
+VERIFICATION_QUERY = """
+query CortexXsoarVerification($op_id: String!) {
+  op(op_id: $op_id) {
+    op_id
+    portal_op_state
+    scheduled_at
+    completed_at
+    etl_completed_at
+    canceled_at
+    portal_url
+  }
+  weakness_series_metadata {
+    unprocessed_ops { op_id }
+  }
+}
+"""
 
 WEAKNESS_DETAIL_FIELDS = """
     uuid
@@ -309,6 +369,15 @@ def parse_limit(value: Any, arg_name: str, default: int) -> int:
     if not 1 <= limit <= MAX_FETCH_LIMIT:
         raise DemistoException(f"{arg_name} must be between 1 and {MAX_FETCH_LIMIT}.")
     return limit
+
+
+def parse_seconds(value: Any, arg_name: str, default: int) -> int:
+    """A positive number of seconds. Empty means the default."""
+    number = arg_to_number(value, arg_name=arg_name)
+    seconds = default if number is None else number
+    if seconds < 1:
+        raise DemistoException(f"{arg_name} must be a positive number of seconds.")
+    return seconds
 
 
 def unique(values: Iterable[str]) -> list[str]:
@@ -725,6 +794,29 @@ class Client(BaseClient):
     def get_series_scan_page(self, page_input: dict[str, Any]) -> list[dict[str, Any]]:
         data = self.graphql(SERIES_SCAN_QUERY, {"page_input": page_input})
         return page_rows(data, "weakness_series_page", "weakness_series")
+
+    def schedule_verify(self, series_uuid: str) -> dict[str, Any]:
+        """Start a 1-Click Verify pentest for one weakness series (its NodeZero uuid). Returns NodeZero's result: the
+        pentests it started and the failures with their reasons."""
+        variables = {"input": {"weakness_series_uuids": [series_uuid], "skip_if_active_or_queued": True}}
+        result = self.graphql(SCHEDULE_VERIFY_MUTATION, variables).get("schedule_weakness_series_1cv_ops")
+        if not isinstance(result, dict):
+            raise DemistoException("NodeZero returned no result for the 1-Click Verify request.")
+        return result
+
+    def get_verification(self, pentest_id: str) -> tuple[dict[str, Any], bool]:
+        """A pentest and whether NodeZero has yet to process it into weakness series. A pentest NodeZero doesn't return
+        (no such pentest, or not one this key can read) raises."""
+        data = self.graphql(VERIFICATION_QUERY, {"op_id": pentest_id})
+        pentest = data.get("op")
+        if not isinstance(pentest, dict):
+            raise DemistoException(f"NodeZero returned no pentest {pentest_id}.")
+        metadata = data.get("weakness_series_metadata")
+        ops = metadata.get("unprocessed_ops") if isinstance(metadata, dict) else None
+        if not isinstance(ops, list):
+            raise DemistoException("NodeZero's weakness series metadata lacked the unprocessed pentests.")
+        unprocessed = {as_text(op.get("op_id")) for op in ops if isinstance(op, dict)}
+        return pentest, pentest_id in unprocessed
 
     def get_processing_marker(self) -> dict[str, Any] | None:
         """The processing marker (see processing_marker), or None when the request fails, so the caller reads the series
@@ -1823,9 +1915,12 @@ def reopen_entries(record: dict[str, Any], last_update: datetime | None) -> list
     ]
 
 
-def close_entries(record: dict[str, Any], last_update: datetime | None, close_mitigated: bool) -> list[dict[str, Any]]:
+def close_entries(
+    record: dict[str, Any], last_update: datetime | None, close_mitigated: bool, playbook_pentest: str | None = None
+) -> list[dict[str, Any]]:
     """Entries that close the incident and log why, when close_mitigated is set and the series is MITIGATED with a
-    last_mitigated_at after the incident's last update minus MIRROR_LAG (as in reopen_entries).
+    last_mitigated_at after the incident's last update minus MIRROR_LAG (as in reopen_entries). None when a playbook
+    closes the incident itself for the same pentest (playbook_pentest, see note_playbook_close).
 
     Only a 1-Click Verify pentest marks a series MITIGATED (NO_LONGER_FOUND never closes, D15). The close notes and
     the War Room entry name that pentest and when it confirmed the fix. NodeZero gives no link to a pentest, so the
@@ -1835,6 +1930,12 @@ def close_entries(record: dict[str, Any], last_update: datetime | None, close_mi
     if not close_mitigated or record.get("status") != MITIGATED or mitigated is None:
         return []
     if last_update is not None and mitigated <= as_naive_utc(last_update) - MIRROR_LAG:
+        return []
+    if playbook_pentest is not None and playbook_pentest == record.get("last_mitigated_op_id"):
+        demisto.debug(
+            f"Not closing the incident of weakness series {record.get('weakness_series_id')}: the playbook that ran 1-Click"
+            f" Verify pentest {playbook_pentest} closes it."
+        )
         return []
     pentest = record.get("last_mitigated_op_id") or "(not reported)"
     notes = (
@@ -1885,6 +1986,11 @@ def remote_series_row(client: Client, key: str) -> dict[str, Any] | None:
         demisto.debug(f"Weakness series {key} came from the mirroring cache.")
         return cached
     demisto.info(f"Weakness series {key} isn't in the mirroring cache; reading it from NodeZero.")
+    return read_series(client, key)
+
+
+def read_series(client: Client, key: str) -> dict[str, Any] | None:
+    """The series row whose finding_series_uuid is `key`, read from NodeZero; None when NodeZero has no such series."""
     page_input = series_page_input(1, [{"field_name": "finding_series_uuid", "values": [key]}])
     rows = client.get_series_page({**page_input, "page_size": 1})
     return rows[0] if rows else None
@@ -1904,7 +2010,8 @@ def remote_series_data(
     weakness = client.get_weaknesses({weakness_uuid: [weakness_series_id(key)]}).get(weakness_uuid) if weakness_uuid else None
     record = build_series_record(series, weakness)
     last_update = arg_to_datetime(last_update_arg) if last_update_arg else None
-    entries = reopen_entries(record, last_update) + close_entries(record, last_update, close_mitigated)
+    playbook_pentest = playbook_close_of(record.get("weakness_series_id"))
+    entries = reopen_entries(record, last_update) + close_entries(record, last_update, close_mitigated, playbook_pentest)
     if weakness is None:
         record = {name: value for name, value in record.items() if name not in WEAKNESS_DETAIL_KEYS}
     return GetRemoteDataResponse(mirrored_object={**record, **extras}, entries=entries)
@@ -1983,6 +2090,182 @@ def get_weaknesses_command(client: Client, args: dict[str, Any]) -> CommandResul
 """ MAIN """
 
 
+def verify_refusal(series: dict[str, Any], key: str) -> str | None:
+    """Why 1-Click Verify can't start for this series, or None when it can (REQ-18). NodeZero decides eligibility; an
+    unknown eligibility is left for NodeZero to refuse."""
+    series_id = weakness_series_id(key)
+    if as_text(series.get("uuid")) is None:
+        return f"NodeZero returned weakness series {series_id} without its NodeZero uuid, so 1-Click Verify can't start."
+    if series.get("status") == MITIGATED:
+        return (
+            f"Weakness series {series_id} is already MITIGATED (pentest {series.get('last_mitigated_op_id') or '(not reported)'}"
+            f" confirmed the fix at {to_iso_utc(series.get('last_mitigated_at')) or '(not reported)'}), so there is nothing"
+            " to verify."
+        )
+    if series.get("is_one_click_verify") is False:
+        return f"NodeZero says weakness series {series_id} can't be re-tested with 1-Click Verify."
+    return None
+
+
+def verify_error(error: DemistoException) -> DemistoException:
+    """NodeZero's refusal of the API key, saying which requirement is missing where NodeZero tells them apart."""
+    text = str(error)
+    if TERMS_ERROR_TEXT in text:
+        return DemistoException(
+            "NodeZero refused to start a 1-Click Verify: the NodeZero user who owns the API key hasn't accepted the Terms &"
+            f" Conditions. Log in to the Horizon3.ai Portal as that user and accept them. ({text})"
+        )
+    if NOT_AUTHORIZED_ERROR_TEXT in text:
+        return DemistoException(
+            "NodeZero refused to start a 1-Click Verify. The API key must belong to a NodeZero user with the Org Admin or"
+            f" User role, and 1-Click Verify must be enabled on the NodeZero account. ({text})"
+        )
+    return error
+
+
+def start_verification(client: Client, key: str) -> dict[str, Any]:
+    """Start a 1-Click Verify pentest for the series whose finding_series_uuid is `key`; return its verification record."""
+    series = read_series(client, key)
+    if series is None:
+        raise DemistoException(f"NodeZero has no weakness series {key}.")
+    refusal = verify_refusal(series, key)
+    if refusal is not None:
+        raise DemistoException(refusal)
+    try:
+        result = client.schedule_verify(str(series["uuid"]))
+    except DemistoException as error:
+        raise verify_error(error) from error
+    ops = [entry.get("op") for entry in result.get("ops") or [] if isinstance(entry, dict)]
+    pentest = next((op for op in ops if isinstance(op, dict) and as_text(op.get("op_id"))), None)
+    if pentest is None:
+        reasons = [as_text(failure.get("reason")) for failure in result.get("failures") or [] if isinstance(failure, dict)]
+        reason = "; ".join(reason for reason in reasons if reason) or "NodeZero gave no reason"
+        raise DemistoException(f"NodeZero didn't start a 1-Click Verify for weakness series {weakness_series_id(key)}: {reason}")
+    demisto.info(f"Started 1-Click Verify pentest {pentest['op_id']} for weakness series {weakness_series_id(key)}.")
+    return verification_record(pentest, key, processed=False, result=VERIFY_PENDING)
+
+
+def verification_result(pentest: dict[str, Any], unprocessed: bool, series: dict[str, Any]) -> tuple[bool, str]:
+    """Whether NodeZero has processed the verify pentest into weakness series, and the series' result.
+
+    Mitigated when the pentest is the series' last mitigation, FoundAgain when the pentest found the weakness again, and
+    NotConfirmed when NodeZero processed the pentest without either (for example, the asset wasn't reached) or the
+    pentest failed before NodeZero could process it. Pending until then.
+    """
+    pentest_id = pentest.get("op_id")
+    processed = pentest.get("etl_completed_at") is not None and not unprocessed
+    if series.get("last_mitigated_op_id") == pentest_id:
+        return processed, VERIFY_MITIGATED
+    if series.get("last_found_op_id") == pentest_id:
+        return processed, VERIFY_FOUND_AGAIN
+    failed = pentest.get("portal_op_state") == FAILED_PENTEST_STATE or pentest.get("canceled_at") is not None
+    if processed or (failed and pentest.get("etl_completed_at") is None):
+        return processed, VERIFY_NOT_CONFIRMED
+    return processed, VERIFY_PENDING
+
+
+def read_verification(client: Client, pentest_id: str, key: str | None) -> dict[str, Any]:
+    """The verification record of a pentest, with the result for the series whose finding_series_uuid is `key`."""
+    pentest, unprocessed = client.get_verification(pentest_id)
+    if key is None:
+        processed = pentest.get("etl_completed_at") is not None and not unprocessed
+        return verification_record(pentest, None, processed, None)
+    series = read_series(client, key)
+    if series is None:
+        raise DemistoException(f"NodeZero has no weakness series {key}.")
+    processed, result = verification_result(pentest, unprocessed, series)
+    return verification_record(pentest, key, processed, result)
+
+
+def verification_record(pentest: dict[str, Any], key: str | None, processed: bool, result: str | None) -> dict[str, Any]:
+    """The NodeZero.Verification context of a verify pentest, without the values that don't apply."""
+    record = {
+        "PentestId": as_text(pentest.get("op_id")),
+        "State": as_text(pentest.get("portal_op_state")),
+        "ScheduledAt": to_iso_utc(pentest.get("scheduled_at")),
+        "CompletedAt": to_iso_utc(pentest.get("completed_at")),
+        "Processed": processed,
+        "PortalUrl": as_text(pentest.get("portal_url")),
+        "FindingSeriesUuid": key,
+        "WeaknessSeriesId": weakness_series_id(key) if key is not None else None,
+        "Result": result,
+    }
+    return {name: value for name, value in record.items() if value is not None}
+
+
+def verification_results(record: dict[str, Any], heading: str) -> CommandResults:
+    return CommandResults(
+        readable_output=tableToMarkdown(heading, record, headers=VERIFICATION_TABLE_HEADERS, headerTransform=pascalToSpace),
+        outputs_prefix="NodeZero.Verification",
+        outputs_key_field=["PentestId", "FindingSeriesUuid"],
+        outputs=record,
+    )
+
+
+def note_playbook_close(key: str, pentest_id: str) -> None:
+    """Remember that a playbook closes the incident of this series for this verify pentest, so incoming mirroring
+    doesn't close it again (see close_entries). Keeps the newest MAX_PLAYBOOK_CLOSES entries. Two playbooks finishing
+    at once can lose one entry, which only means that incident gets mirroring's close note too."""
+    closes = stored_playbook_closes((get_integration_context() or {}).get(PLAYBOOK_CLOSES_CONTEXT_KEY))
+    series_key = created_key(weakness_series_id(key))
+    closes.pop(series_key, None)
+    closes[series_key] = pentest_id
+    merge_into_integration_context({PLAYBOOK_CLOSES_CONTEXT_KEY: dict(list(closes.items())[-MAX_PLAYBOOK_CLOSES:])})
+
+
+def stored_playbook_closes(raw: Any) -> dict[str, str]:
+    """The readable entries of the stored playbook closes, oldest first."""
+    if not isinstance(raw, dict):
+        return {}
+    return {key: value for key, value in raw.items() if isinstance(key, str) and isinstance(value, str)}
+
+
+def playbook_close_of(series_id: Any) -> str | None:
+    """The verify pentest whose Mitigated result a playbook closes this series' incident for, if any."""
+    if not isinstance(series_id, str):
+        return None
+    closes = stored_playbook_closes((get_integration_context() or {}).get(PLAYBOOK_CLOSES_CONTEXT_KEY))
+    return closes.get(created_key(series_id))
+
+
+def weakness_series_verify_command(client: Client, args: dict[str, Any]) -> CommandResults:
+    """Start a 1-Click Verify pentest for one weakness series and, with polling, check it every interval_in_seconds until
+    it has a result. Each check is a new run with the pentest ID in its arguments (an XSOAR scheduled command)."""
+    key = as_text(args.get("finding_series_uuid"))
+    if key is None:
+        raise DemistoException("finding_series_uuid is required.")
+    polling = argToBoolean(args.get("polling", True))
+    interval = parse_seconds(args.get("interval_in_seconds"), "interval_in_seconds", DEFAULT_VERIFY_INTERVAL_SECONDS)
+    timeout = parse_seconds(args.get("timeout_in_seconds"), "timeout_in_seconds", DEFAULT_VERIFY_TIMEOUT_SECONDS)
+    pentest_id = as_text(args.get("pentest_id"))
+    first_run = pentest_id is None
+    record = start_verification(client, key) if pentest_id is None else read_verification(client, pentest_id, key)
+    if record["Result"] == VERIFY_MITIGATED and argToBoolean(args.get("playbook_closes_incident", False)):
+        note_playbook_close(key, record["PentestId"])
+    if not polling or record["Result"] != VERIFY_PENDING:
+        return verification_results(record, "NodeZero 1-Click Verify")
+    ScheduledCommand.raise_error_if_not_supported()
+    next_args = {**args, "pentest_id": record["PentestId"]}
+    scheduled = ScheduledCommand(VERIFY_COMMAND, next_run_in_seconds=interval, args=next_args, timeout_in_seconds=timeout)
+    if not first_run:
+        return CommandResults(scheduled_command=scheduled)
+    results = verification_results(record, "NodeZero 1-Click Verify started")
+    results.readable_output = (
+        f"{results.readable_output}\nChecking pentest {record['PentestId']} for a result every {interval} seconds."
+    )
+    results.scheduled_command = scheduled
+    return results
+
+
+def verification_get_command(client: Client, args: dict[str, Any]) -> CommandResults:
+    """Return a 1-Click Verify pentest's state and, for a weakness series, its result."""
+    pentest_id = as_text(args.get("pentest_id"))
+    if pentest_id is None:
+        raise DemistoException("pentest_id is required.")
+    record = read_verification(client, pentest_id, as_text(args.get("finding_series_uuid")))
+    return verification_results(record, "NodeZero 1-Click Verify")
+
+
 def main() -> None:  # pragma: no cover - wiring only; each branch is tested through its command function
     params = demisto.params()
     args = demisto.args()
@@ -2018,6 +2301,10 @@ def main() -> None:  # pragma: no cover - wiring only; each branch is tested thr
             return_results(weakness_series_fetch_command(client, args, parse_severities(params.get("severity"))))
         elif command == "nodezero-get-weaknesses":
             return_results(get_weaknesses_command(client, args))
+        elif command == VERIFY_COMMAND:
+            return_results(weakness_series_verify_command(client, args))
+        elif command == "nodezero-verification-get":
+            return_results(verification_get_command(client, args))
         else:
             raise NotImplementedError(f"Command {command} is not implemented.")
     except Exception as error:

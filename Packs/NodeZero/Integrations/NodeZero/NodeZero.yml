@@ -247,6 +247,106 @@ script:
     - contextPath: NodeZero.WeaknessSeries.TargetIpv6Addresses
       description: 'The IPv6 addresses of the affected asset.'
       type: String
+  - name: nodezero-weakness-series-verify
+    description: 'Starts a NodeZero 1-Click Verify pentest that re-tests one weakness series, and by default checks it until it has a result. The API key must belong to a NodeZero user with the Org Admin or User role who has accepted the Terms & Conditions, and 1-Click Verify must be enabled on the NodeZero account. Refuses a series that is already MITIGATED, one NodeZero says can''t be re-tested, and one that already has a 1-Click Verify queued or running.'
+    polling: true
+    arguments:
+    - name: finding_series_uuid
+      description: 'The finding_series_uuid of the weakness series to re-test: the incident''s mirror ID (dbotMirrorId) or NodeZero.WeaknessSeries.FindingSeriesUuid.'
+      required: true
+    - name: polling
+      description: Whether to check the pentest until it has a result. Choose false to only start it, then use nodezero-verification-get.
+      required: false
+      auto: PREDEFINED
+      predefined:
+      - 'true'
+      - 'false'
+      defaultValue: 'true'
+    - name: interval_in_seconds
+      description: How often to check the pentest, in seconds.
+      required: false
+      defaultValue: '300'
+    - name: timeout_in_seconds
+      description: How long to keep checking, in seconds. The pentest waits for its runner, runs, and is then processed by NodeZero, which can take hours. After the timeout, use nodezero-verification-get with the pentest ID.
+      required: false
+      defaultValue: '86400'
+    - name: playbook_closes_incident
+      description: Set to true when the calling playbook closes the incident on a Mitigated result, so incoming mirroring doesn't also close it and log a second note for the same pentest. The NodeZero - 1-Click Verify playbook sets it.
+      required: false
+      auto: PREDEFINED
+      predefined:
+      - 'true'
+      - 'false'
+      defaultValue: 'false'
+    - name: pentest_id
+      description: The ID of the pentest being checked. Set by the command when it polls.
+      required: false
+      hidden: true
+    outputs:
+    - contextPath: NodeZero.Verification.PentestId
+      description: 'The ID of the 1-Click Verify pentest.'
+      type: String
+    - contextPath: NodeZero.Verification.State
+      description: 'The pentest''s state in NodeZero, for example scheduled, running, processing, done or error.'
+      type: String
+    - contextPath: NodeZero.Verification.ScheduledAt
+      description: 'When the pentest was scheduled, in ISO 8601 UTC format (for example, 2026-01-15T12:34:56.789Z).'
+      type: Date
+    - contextPath: NodeZero.Verification.CompletedAt
+      description: 'When the pentest finished, in ISO 8601 UTC format (for example, 2026-01-15T12:34:56.789Z).'
+      type: Date
+    - contextPath: NodeZero.Verification.Processed
+      description: 'Whether NodeZero has processed the pentest into weakness series, so the result is final.'
+      type: Boolean
+    - contextPath: NodeZero.Verification.PortalUrl
+      description: 'The link to the pentest in the Horizon3.ai Portal.'
+      type: String
+    - contextPath: NodeZero.Verification.FindingSeriesUuid
+      description: 'The finding_series_uuid of the re-tested weakness series.'
+      type: String
+    - contextPath: NodeZero.Verification.WeaknessSeriesId
+      description: 'The Weakness Series ID of the re-tested weakness series.'
+      type: String
+    - contextPath: NodeZero.Verification.Result
+      description: 'The result for the weakness series: Mitigated (the pentest confirmed the fix), FoundAgain (the pentest found the weakness again), NotConfirmed (NodeZero processed the pentest without either, for example because the asset wasn''t reached, or the pentest failed), or Pending (no result yet).'
+      type: String
+  - name: nodezero-verification-get
+    description: Returns a NodeZero 1-Click Verify pentest's state and, for a weakness series, its result.
+    arguments:
+    - name: pentest_id
+      description: The ID of the 1-Click Verify pentest (NodeZero.Verification.PentestId).
+      required: true
+    - name: finding_series_uuid
+      description: 'The finding_series_uuid of a weakness series the pentest re-tests, to return its result: the incident''s mirror ID (dbotMirrorId) or NodeZero.WeaknessSeries.FindingSeriesUuid.'
+      required: false
+    outputs:
+    - contextPath: NodeZero.Verification.PentestId
+      description: 'The ID of the 1-Click Verify pentest.'
+      type: String
+    - contextPath: NodeZero.Verification.State
+      description: 'The pentest''s state in NodeZero, for example scheduled, running, processing, done or error.'
+      type: String
+    - contextPath: NodeZero.Verification.ScheduledAt
+      description: 'When the pentest was scheduled, in ISO 8601 UTC format (for example, 2026-01-15T12:34:56.789Z).'
+      type: Date
+    - contextPath: NodeZero.Verification.CompletedAt
+      description: 'When the pentest finished, in ISO 8601 UTC format (for example, 2026-01-15T12:34:56.789Z).'
+      type: Date
+    - contextPath: NodeZero.Verification.Processed
+      description: 'Whether NodeZero has processed the pentest into weakness series, so the result is final.'
+      type: Boolean
+    - contextPath: NodeZero.Verification.PortalUrl
+      description: 'The link to the pentest in the Horizon3.ai Portal.'
+      type: String
+    - contextPath: NodeZero.Verification.FindingSeriesUuid
+      description: 'The finding_series_uuid of the re-tested weakness series.'
+      type: String
+    - contextPath: NodeZero.Verification.WeaknessSeriesId
+      description: 'The Weakness Series ID of the re-tested weakness series.'
+      type: String
+    - contextPath: NodeZero.Verification.Result
+      description: 'The result for the weakness series: Mitigated (the pentest confirmed the fix), FoundAgain (the pentest found the weakness again), NotConfirmed (NodeZero processed the pentest without either, for example because the asset wasn''t reached, or the pentest failed), or Pending (no result yet).'
+      type: String
   - name: nodezero-get-weaknesses
     description: Deprecated. Use nodezero-weakness-series-fetch instead. Retrieves HIGH and CRITICAL weaknesses discovered by NodeZero pentests, one per pentest.
     deprecated: true

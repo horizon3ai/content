@@ -4,7 +4,7 @@ Fetches [NodeZero](https://www.horizon3.ai/nodezero/) weakness series as inciden
 
 ### Obtain an API Key
 
-The API key must have **read** access to weakness series.
+The API key must have **read** access to weakness series. To start 1-Click Verify pentests, it must belong to a NodeZero user with the Org Admin or User role who has accepted the Terms & Conditions, and 1-Click Verify must be enabled on the NodeZero account.
 
 1. Log in to the [Horizon3.ai Portal](https://portal.horizon3ai.com/).
 2. Navigate to **Settings** > **My Settings** > **API Keys**.

@@ -24,6 +24,9 @@ from CommonServerPython import (
     EntryType,
     GetModifiedRemoteDataResponse,
     GetRemoteDataResponse,
+    ScheduledCommand,
+    pascalToSpace,
+    tableToMarkdown,
 )
 
 import NodeZero
@@ -202,6 +205,11 @@ def make_weakness(index: int) -> dict[str, Any]:
 
 
 SERIES_SCHEMA = frozenset(S1)  # the weakness_series fields the fake API serves: those of the fixture rows
+# The Op fields in NodeZero's public API (h3-gql docs/metadata.public.json). 1-Click Verify reads only public fields.
+PUBLIC_OP_FIELDS = frozenset(
+    "canceled_at completed_at created_at etl_completed_at launched_at one_click_verify_data op_id op_name op_state"
+    " op_type portal_op_state portal_url runner_name runner_uuid scheduled_at".split()
+)
 
 
 def selected_fields(query: str) -> list[str]:
@@ -212,7 +220,7 @@ def selected_fields(query: str) -> list[str]:
 
 
 def operation_name(query: str) -> str:
-    match = re.search(r"query\s+(\w+)", query)
+    match = re.search(r"(?:query|mutation)\s+(\w+)", query)
     assert match, query
     return match.group(1)
 
@@ -313,6 +321,9 @@ class FakeNodeZero:
         # doesn't set it reads the series on every fetch and scan, as before the read gate.
         self.processing: dict[str, Any] | None = None
         self.marker_checks = 0
+        self.pentests: dict[str, dict[str, Any]] = {}  # the pentests by op_id; 1-Click Verify adds them
+        self.unprocessed: list[str] = []  # the pentests not yet processed into weakness series
+        self.verifying: set[str] = set()  # the series uuids with a 1-Click Verify queued or running
         requests_mock.post(f"{BASE_URL}/v1/auth", text=self._auth)
         requests_mock.post(f"{BASE_URL}/v1/graphql", text=self._graphql)
 
@@ -407,8 +418,69 @@ class FakeNodeZero:
             return {"weaknesses_page": {"weaknesses": copy.deepcopy(rows[start : start + page_input["page_size"]])}}
         if operation == "CortexXsoarProcessingMarker":
             return self._processing_marker(variables["page_input"])
+        if operation == "CortexXsoarScheduleVerify":
+            return self._schedule_verify(query, variables["input"])
+        if operation == "CortexXsoarVerification":
+            self._check_op_fields(query)
+            pentest = self.pentests.get(variables["op_id"])
+            return {
+                "op": copy.deepcopy(pentest),
+                "weakness_series_metadata": {"unprocessed_ops": [{"op_id": op_id} for op_id in self.unprocessed]},
+            }
         self.errors.append(f"unknown operation {operation}")
         return {}
+
+    def _check_op_fields(self, query: str) -> None:
+        block = re.search(r"op(?:\(op_id: \$op_id\))? \{([^{}]*)\}", query)
+        unknown = [field for field in block.group(1).split() if field not in PUBLIC_OP_FIELDS] if block else ["(no op block)"]
+        if unknown:
+            self.errors.append(f"selects Op fields that aren't public: {unknown}")
+
+    def _schedule_verify(self, query: str, verify_input: dict[str, Any]) -> dict[str, Any]:
+        """Start a pentest per series uuid, as NodeZero does when each comes from a different pentest."""
+        self._check_op_fields(query)
+        if verify_input.get("skip_if_active_or_queued") is not True or set(verify_input) != {
+            "weakness_series_uuids",
+            "skip_if_active_or_queued",
+        }:
+            self.errors.append(f"unexpected 1-Click Verify input {verify_input}")
+        ops, failures = [], []
+        for series_uuid in verify_input["weakness_series_uuids"]:
+            if series_uuid in self.verifying:
+                reason = f"Weakness series {series_uuid} already has an active or queued 1CV op."
+                failures.append({"reason": reason, "for_weakness_series_uuids": [series_uuid]})
+                continue
+            op_id = f"op-verify-{len(self.pentests) + 1}"
+            self.pentests[op_id] = {
+                "op_id": op_id,
+                "portal_op_state": "scheduled",
+                "scheduled_at": "2026-11-10T12:00:00",
+                "completed_at": None,
+                "etl_completed_at": None,
+                "canceled_at": None,
+                "portal_url": f"https://portal.example.com/pentests/{op_id}",
+            }
+            self.unprocessed.append(op_id)
+            self.verifying.add(series_uuid)
+            ops.append({"op": copy.deepcopy(self.pentests[op_id])})
+        return {"schedule_weakness_series_1cv_ops": {"ops_count": len(ops), "ops": ops, "failures": failures}}
+
+    def finish(self, op_id: str, found: tuple[dict[str, Any], ...] = (), mitigated: tuple[dict[str, Any], ...] = ()) -> None:
+        """NodeZero runs the pentest and processes it: it finds the `found` series again and mitigates the `mitigated`."""
+        self.pentests[op_id].update(
+            portal_op_state="done", completed_at="2026-11-10T13:00:00", etl_completed_at="2026-11-10T13:10:00"
+        )
+        self.unprocessed.remove(op_id)
+        for row in found:
+            row.update(last_found_op_id=op_id, last_pentested_op_id=op_id)
+        for row in mitigated:
+            row.update(
+                status="MITIGATED",
+                is_open=False,
+                last_mitigated_op_id=op_id,
+                last_mitigated_at="2026-11-10T13:10:00Z",
+                last_pentested_op_id=op_id,
+            )
 
     def _processing_marker(self, page_input: dict[str, Any]) -> dict[str, Any]:
         expected = {"page_num": 1, "page_size": 1, "sort_inputs": [{"order_by": "etl_completed_at", "sort_order": "DESC"}]}
@@ -4003,3 +4075,315 @@ def test_fetch_gate_ignores_the_order_severities_are_selected_in(fake: FakeNodeZ
     incidents, _ = fetch(client, last_run, severities=["CRITICAL", "HIGH"])
     assert incidents == []
     assert len(fake.page_inputs()) == 1  # the second run read nothing
+
+
+# 1-Click Verify (nodezero-weakness-series-verify, nodezero-verification-get)
+
+
+@pytest.fixture
+def scheduling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """demistomock reports Cortex XSOAR 5.5.0, which has no scheduled commands; polling needs 6.2."""
+    monkeypatch.setattr(ScheduledCommand, "raise_error_if_not_supported", staticmethod(lambda: None))
+
+
+def verify(client: Any, **args: Any) -> CommandResults:
+    return NodeZero.weakness_series_verify_command(client, {"finding_series_uuid": finding_path(1), **args})
+
+
+VERIFY_STARTED = {
+    "PentestId": "op-verify-1",
+    "State": "scheduled",
+    "ScheduledAt": "2026-11-10T12:00:00.000Z",
+    "Processed": False,
+    "PortalUrl": "https://portal.example.com/pentests/op-verify-1",
+    "FindingSeriesUuid": finding_path(1),
+    "WeaknessSeriesId": series_id(1),
+    "Result": "Pending",
+}
+
+
+def test_verify_without_polling_starts_the_pentest_and_returns_it(fake: FakeNodeZero, client: NodeZero.Client) -> None:
+    fake.add_series([make_series(1)])
+    results = verify(client, polling="false")
+    assert results.outputs == VERIFY_STARTED
+    assert (results.outputs_prefix, results.outputs_key_field) == ("NodeZero.Verification", ["PentestId", "FindingSeriesUuid"])
+    assert results.scheduled_command is None
+    assert results.readable_output.startswith("### NodeZero 1-Click Verify\n")
+    assert [call["variables"] for call in fake.graphql_calls("CortexXsoarScheduleVerify")] == [
+        {"input": {"weakness_series_uuids": [fake.series[0]["uuid"]], "skip_if_active_or_queued": True}}
+    ]
+
+
+def test_verify_polls_until_the_pentest_has_a_result(
+    fake: FakeNodeZero, client: NodeZero.Client, scheduling: None, integration_context: dict[str, Any]
+) -> None:
+    fake.add_series([make_series(1)])
+    first = verify(client)
+    assert first.outputs == VERIFY_STARTED
+    assert first.readable_output.endswith("\nChecking pentest op-verify-1 for a result every 300 seconds.")
+    scheduled = first.scheduled_command
+    assert (scheduled._command, scheduled._next_run, scheduled._timeout) == ("nodezero-weakness-series-verify", "300", "86400")
+    assert scheduled._args == {"finding_series_uuid": finding_path(1), "pentest_id": "op-verify-1"}
+    # Still running: the next check schedules another and shows nothing.
+    fake.pentests["op-verify-1"]["portal_op_state"] = "running"
+    second = verify(client, **scheduled._args)
+    assert (second.outputs, second.readable_output) == (None, None)
+    assert second.scheduled_command._args == scheduled._args
+    assert len(fake.graphql_calls("CortexXsoarScheduleVerify")) == 1  # polling never starts a second pentest
+    # Finished but not processed yet: still pending.
+    fake.pentests["op-verify-1"].update(portal_op_state="processing", etl_completed_at="2026-11-10T13:10:00")
+    assert verify(client, **scheduled._args).scheduled_command is not None
+    fake.finish("op-verify-1", mitigated=(fake.series[0],))
+    last = verify(client, **scheduled._args)
+    assert last.scheduled_command is None
+    assert last.outputs == {
+        **VERIFY_STARTED,
+        "State": "done",
+        "CompletedAt": "2026-11-10T13:00:00.000Z",
+        "Processed": True,
+        "Result": "Mitigated",
+    }
+    assert "playbook_closes" not in integration_context  # only a playbook that closes the incident says so
+
+
+@pytest.mark.parametrize("interval, timeout", [("60", "600"), (None, None)])
+def test_verify_polling_interval_and_timeout(
+    fake: FakeNodeZero, client: NodeZero.Client, scheduling: None, interval: str | None, timeout: str | None
+) -> None:
+    fake.add_series([make_series(1)])
+    scheduled = verify(client, interval_in_seconds=interval, timeout_in_seconds=timeout).scheduled_command
+    assert (scheduled._next_run, scheduled._timeout) == (interval or "300", timeout or "86400")
+
+
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        ({"finding_series_uuid": ""}, "finding_series_uuid is required."),
+        ({"interval_in_seconds": "0"}, "interval_in_seconds must be a positive number of seconds."),
+        ({"timeout_in_seconds": "-5"}, "timeout_in_seconds must be a positive number of seconds."),
+    ],
+)
+def test_verify_rejects_bad_arguments(fake: FakeNodeZero, client: NodeZero.Client, args: dict[str, str], message: str) -> None:
+    with pytest.raises(DemistoException, match=re.escape(message)):
+        verify(client, **args)
+    assert fake.graphql_calls() == []
+
+
+def test_verify_marks_the_playbook_close_only_on_a_mitigated_result(
+    fake: FakeNodeZero, client: NodeZero.Client, scheduling: None, integration_context: dict[str, Any]
+) -> None:
+    fake.add_series([make_series(1)])
+    args = verify(client, playbook_closes_incident="true").scheduled_command._args
+    assert "playbook_closes" not in integration_context  # started, no result yet
+    fake.finish("op-verify-1", mitigated=(fake.series[0],))
+    assert verify(client, **args).outputs["Result"] == "Mitigated"
+    assert integration_context["playbook_closes"] == {seen_key(1): "op-verify-1"}
+
+
+@pytest.mark.parametrize(
+    "row, message",
+    [
+        (None, f"NodeZero has no weakness series {finding_path(1)}."),
+        (
+            {"uuid": None},
+            f"NodeZero returned weakness series {series_id(1)} without its NodeZero uuid, so 1-Click Verify can't start.",
+        ),
+        (
+            {"status": "MITIGATED", "last_mitigated_op_id": "op-7", "last_mitigated_at": "2026-11-09T08:00:00Z"},
+            f"Weakness series {series_id(1)} is already MITIGATED (pentest op-7 confirmed the fix at"
+            " 2026-11-09T08:00:00.000Z), so there is nothing to verify.",
+        ),
+        (
+            {"status": "MITIGATED", "last_mitigated_op_id": None, "last_mitigated_at": None},
+            f"Weakness series {series_id(1)} is already MITIGATED (pentest (not reported) confirmed the fix at"
+            " (not reported)), so there is nothing to verify.",
+        ),
+        ({"is_one_click_verify": False}, f"NodeZero says weakness series {series_id(1)} can't be re-tested with 1-Click Verify."),
+    ],
+)
+def test_verify_refuses_an_ineligible_series_and_says_why(
+    fake: FakeNodeZero, client: NodeZero.Client, row: dict[str, Any] | None, message: str
+) -> None:
+    if row is not None:
+        fake.add_series([make_series(1, **row)])
+    with pytest.raises(DemistoException, match=re.escape(message)):
+        verify(client)
+    assert fake.graphql_calls("CortexXsoarScheduleVerify") == []
+
+
+def test_unknown_eligibility_is_left_for_nodezero_to_decide(fake: FakeNodeZero, client: NodeZero.Client) -> None:
+    fake.add_series([make_series(1, is_one_click_verify=None)])
+    assert verify(client, polling="false").outputs["Result"] == "Pending"
+
+
+def test_verify_reports_why_nodezero_did_not_start_it(fake: FakeNodeZero, client: NodeZero.Client) -> None:
+    fake.add_series([make_series(1)])
+    verify(client, polling="false")
+    uuid = fake.series[0]["uuid"]
+    message = (
+        f"NodeZero didn't start a 1-Click Verify for weakness series {series_id(1)}: Weakness series {uuid} already has an"
+        " active or queued 1CV op."
+    )
+    with pytest.raises(DemistoException, match=re.escape(message)):
+        verify(client, polling="false")
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"ops_count": 0, "ops": [], "failures": []},
+        {"ops_count": 0, "ops": None, "failures": None},
+        {"ops_count": 1, "ops": [{"op": {"op_id": ""}}, {"op": None}, "x"], "failures": [{"reason": None}, "x"]},
+    ],
+)
+def test_verify_without_a_pentest_or_a_reason(fake: FakeNodeZero, client: NodeZero.Client, result: dict[str, Any]) -> None:
+    fake.add_series([make_series(1)])
+    fake.queue("CortexXsoarScheduleVerify", 200, {"data": {"schedule_weakness_series_1cv_ops": result}})
+    with pytest.raises(DemistoException, match=re.escape(f"weakness series {series_id(1)}: NodeZero gave no reason")):
+        verify(client)
+
+
+def test_verify_without_a_result_object(fake: FakeNodeZero, client: NodeZero.Client) -> None:
+    fake.add_series([make_series(1)])
+    fake.queue("CortexXsoarScheduleVerify", 200, {"data": {"schedule_weakness_series_1cv_ops": None}})
+    with pytest.raises(DemistoException, match="^NodeZero returned no result for the 1-Click Verify request.$"):
+        verify(client)
+
+
+@pytest.mark.parametrize(
+    "nodezero_error, message",
+    [
+        (
+            "[403] You must sign the Terms & Conditions",
+            "NodeZero refused to start a 1-Click Verify: the NodeZero user who owns the API key hasn't accepted the Terms &"
+            " Conditions. Log in to the Horizon3.ai Portal as that user and accept them. (NodeZero GraphQL request failed:"
+            " [403] You must sign the Terms & Conditions",
+        ),
+        (
+            "[403] You are not authorized",
+            "NodeZero refused to start a 1-Click Verify. The API key must belong to a NodeZero user with the Org Admin or"
+            " User role, and 1-Click Verify must be enabled on the NodeZero account. (NodeZero GraphQL request failed:"
+            " [403] You are not authorized",
+        ),
+        ("Runner unavailable", "NodeZero GraphQL request failed: Runner unavailable"),
+    ],
+)
+def test_verify_explains_nodezero_refusing_the_key(
+    fake: FakeNodeZero, client: NodeZero.Client, nodezero_error: str, message: str
+) -> None:
+    fake.add_series([make_series(1)])
+    fake.queue("CortexXsoarScheduleVerify", 200, {"errors": [{"message": nodezero_error}], "data": None})
+    with pytest.raises(DemistoException) as raised:
+        verify(client)
+    assert str(raised.value).startswith(message)
+
+
+PENTEST = {
+    "op_id": "op-9",
+    "portal_op_state": "done",
+    "etl_completed_at": "2026-11-10T13:10:00",
+    "canceled_at": None,
+}
+
+
+@pytest.mark.parametrize(
+    "pentest, unprocessed, series, expected",
+    [
+        ({}, False, {"last_mitigated_op_id": "op-9"}, (True, "Mitigated")),
+        ({"etl_completed_at": None}, True, {"last_mitigated_op_id": "op-9"}, (False, "Mitigated")),  # the series shows it
+        ({}, False, {"last_found_op_id": "op-9"}, (True, "FoundAgain")),
+        ({}, False, {"last_found_op_id": "op-8", "last_mitigated_op_id": "op-7"}, (True, "NotConfirmed")),
+        ({}, True, {}, (False, "Pending")),  # processed by the ETL but not into weakness series yet
+        ({"etl_completed_at": None}, False, {}, (False, "Pending")),
+        ({"portal_op_state": "error", "etl_completed_at": None}, True, {}, (False, "NotConfirmed")),
+        (
+            {"portal_op_state": "ended", "canceled_at": "2026-11-10T12:30:00", "etl_completed_at": None},
+            True,
+            {},
+            (False, "NotConfirmed"),
+        ),
+        ({"portal_op_state": "error"}, True, {}, (False, "Pending")),  # it failed, but NodeZero is processing what it found
+    ],
+)
+def test_verification_result(
+    pentest: dict[str, Any], unprocessed: bool, series: dict[str, Any], expected: tuple[bool, str]
+) -> None:
+    assert NodeZero.verification_result({**PENTEST, **pentest}, unprocessed, series) == expected
+
+
+def test_verification_get_returns_the_pentest_and_the_series_result(fake: FakeNodeZero, client: NodeZero.Client) -> None:
+    fake.add_series([make_series(1), make_series(2)])
+    NodeZero.weakness_series_verify_command(client, {"finding_series_uuid": finding_path(1), "polling": "false"})
+    fake.finish("op-verify-1", found=(fake.series[0],))
+    results = NodeZero.verification_get_command(client, {"pentest_id": "op-verify-1", "finding_series_uuid": finding_path(1)})
+    expected = {
+        **VERIFY_STARTED,
+        "State": "done",
+        "CompletedAt": "2026-11-10T13:00:00.000Z",
+        "Processed": True,
+        "Result": "FoundAgain",
+    }
+    assert results.outputs == expected
+    assert results.readable_output == tableToMarkdown(
+        "NodeZero 1-Click Verify", expected, headers=NodeZero.VERIFICATION_TABLE_HEADERS, headerTransform=pascalToSpace
+    )
+    other = NodeZero.verification_get_command(client, {"pentest_id": "op-verify-1", "finding_series_uuid": finding_path(2)})
+    assert other.outputs["Result"] == "NotConfirmed"  # the pentest didn't re-test series 2
+    alone = NodeZero.verification_get_command(client, {"pentest_id": "op-verify-1"})
+    assert alone.outputs == {
+        key: value for key, value in expected.items() if key not in ("FindingSeriesUuid", "WeaknessSeriesId", "Result")
+    }
+    fake.unprocessed.append("op-verify-1")  # as before NodeZero builds it into the weakness series
+    assert NodeZero.verification_get_command(client, {"pentest_id": "op-verify-1"}).outputs["Processed"] is False
+
+
+@pytest.mark.parametrize(
+    "args, data, message",
+    [
+        ({"pentest_id": ""}, None, "pentest_id is required."),
+        ({"pentest_id": "op-x"}, None, "NodeZero returned no pentest op-x."),
+        ({"pentest_id": "op-x"}, {"op": {"op_id": "op-x"}, "weakness_series_metadata": {}}, "lacked the unprocessed pentests"),
+        ({"pentest_id": "op-x"}, {"op": {"op_id": "op-x"}, "weakness_series_metadata": None}, "lacked the unprocessed pentests"),
+        (
+            {"pentest_id": "op-x", "finding_series_uuid": finding_path(5)},
+            {"op": {"op_id": "op-x"}, "weakness_series_metadata": {"unprocessed_ops": [None]}},
+            f"NodeZero has no weakness series {finding_path(5)}.",
+        ),
+    ],
+)
+def test_verification_get_errors(
+    fake: FakeNodeZero, client: NodeZero.Client, args: dict[str, str], data: dict[str, Any] | None, message: str
+) -> None:
+    if data is not None:
+        fake.queue("CortexXsoarVerification", 200, {"data": data})
+    with pytest.raises(DemistoException, match=re.escape(message)):
+        NodeZero.verification_get_command(client, args)
+
+
+def test_mirroring_skips_the_close_a_playbook_makes_for_the_same_pentest(
+    fake: FakeNodeZero, client: NodeZero.Client, integration_context: dict[str, Any], logs: list[tuple[str, str]]
+) -> None:
+    fake.add_series([mitigated_series(1)])  # last mitigated by op-verify-1
+    args = {"id": finding_path(1), "lastUpdate": "2026-11-10T08:00:00Z"}
+    integration_context["playbook_closes"] = {seen_key(1): "op-verify-1"}
+    assert NodeZero.get_remote_data_command(client, args, "In").entries == []
+    assert (
+        "debug",
+        f"Not closing the incident of weakness series {series_id(1)}: the playbook that ran 1-Click Verify pentest"
+        " op-verify-1 closes it.",
+    ) in logs
+    integration_context["playbook_closes"] = {seen_key(1): "op-verify-0"}  # a playbook closed it for an earlier pentest
+    assert len(NodeZero.get_remote_data_command(client, args, "In").entries) == 2
+
+
+def test_playbook_closes_keep_the_newest_entries(integration_context: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(NodeZero, "MAX_PLAYBOOK_CLOSES", 2)
+    integration_context.update(auth_token="t", playbook_closes={seen_key(1): "op-1", "bad": 5, seen_key(2): "op-2"})
+    NodeZero.note_playbook_close(finding_path(1), "op-3")  # series 1 again: moves to the end
+    assert integration_context["playbook_closes"] == {seen_key(2): "op-2", seen_key(1): "op-3"}
+    NodeZero.note_playbook_close(finding_path(3), "op-4")
+    assert integration_context == {"auth_token": "t", "playbook_closes": {seen_key(1): "op-3", seen_key(3): "op-4"}}
+    assert NodeZero.playbook_close_of(series_id(3)) == "op-4"
+    assert NodeZero.playbook_close_of(None) is None
+    integration_context["playbook_closes"] = ["not", "a", "dict"]
+    assert NodeZero.playbook_close_of(series_id(3)) is None
