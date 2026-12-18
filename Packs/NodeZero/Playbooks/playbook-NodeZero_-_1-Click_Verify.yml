@@ -1,0 +1,555 @@
+id: NodeZero - 1-Click Verify
+version: -1
+fromversion: 6.10.0
+name: NodeZero - 1-Click Verify
+description: Re-tests the weakness of a NodeZero Weakness incident with a NodeZero 1-Click Verify pentest, waits for the result, records it on the incident, and closes the incident when the pentest confirms the fix.
+tags:
+- NodeZero
+starttaskid: '0'
+tasks:
+  '0':
+    id: '0'
+    taskid: 66ffe24f-c1d8-55ad-ae98-ab35e1150ad5
+    type: start
+    task:
+      id: 66ffe24f-c1d8-55ad-ae98-ab35e1150ad5
+      version: -1
+      name: ''
+      description: ''
+      type: start
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '1'
+    separatecontext: false
+    continueonerrortype: ''
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 50
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+  '1':
+    id: '1'
+    taskid: e4c3d416-2a1f-56aa-ae88-668e29051b6a
+    type: condition
+    task:
+      id: e4c3d416-2a1f-56aa-ae88-668e29051b6a
+      version: -1
+      name: Can NodeZero re-test this weakness?
+      description: Checks the NodeZero One-Click Verify Eligible field. An empty field is left for NodeZero to decide.
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#default#':
+      - '2'
+      'No':
+      - '11'
+    separatecontext: false
+    conditions:
+    - label: 'No'
+      condition:
+      - - operator: isFalse
+          left:
+            value:
+              simple: incident.nodezerooneclickverifyeligible
+            iscontext: true
+    continueonerrortype: ''
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 190
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+  '2':
+    id: '2'
+    taskid: 4b76fcbe-9aa3-54e4-8445-936eb8241cee
+    type: regular
+    task:
+      id: 4b76fcbe-9aa3-54e4-8445-936eb8241cee
+      version: -1
+      name: Clear earlier verification results
+      description: Deletes NodeZero.Verification from context, so later tasks read this run's result.
+      scriptName: DeleteContext
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '3'
+    scriptarguments:
+      key:
+        simple: NodeZero.Verification
+    separatecontext: false
+    continueonerrortype: ''
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 370
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+  '3':
+    id: '3'
+    taskid: fa96d329-8d4b-5354-946f-e07f63ca308e
+    type: regular
+    task:
+      id: fa96d329-8d4b-5354-946f-e07f63ca308e
+      version: -1
+      name: Start the 1-Click Verify and wait for its result
+      description: Starts a NodeZero 1-Click Verify pentest that re-tests the weakness series, and checks it until it has a result.
+      script: NodeZero|||nodezero-weakness-series-verify
+      type: regular
+      iscommand: true
+      brand: NodeZero
+    nexttasks:
+      '#none#':
+      - '4'
+    scriptarguments:
+      finding_series_uuid:
+        simple: ${inputs.FindingSeriesUuid}
+      playbook_closes_incident:
+        simple: ${inputs.CloseIncident}
+      timeout_in_seconds:
+        simple: ${inputs.TimeoutSeconds}
+      polling:
+        simple: 'true'
+    separatecontext: false
+    continueonerrortype: ''
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 530
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+  '4':
+    id: '4'
+    taskid: 4b296fb9-f794-5c47-bb77-55d4f3079b5f
+    type: regular
+    task:
+      id: 4b296fb9-f794-5c47-bb77-55d4f3079b5f
+      version: -1
+      name: Record the result on the incident
+      description: commands.local.cmd.set.incident
+      script: Builtin|||setIncident
+      type: regular
+      iscommand: true
+      brand: Builtin
+    nexttasks:
+      '#none#':
+      - '5'
+    scriptarguments:
+      nodezeroverificationresult:
+        complex:
+          root: NodeZero.Verification
+          accessor: Result
+          transformers:
+          - operator: LastArrayElement
+      nodezeroverificationpentestid:
+        complex:
+          root: NodeZero.Verification
+          accessor: PentestId
+          transformers:
+          - operator: LastArrayElement
+    separatecontext: false
+    continueonerrortype: ''
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 700
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+  '5':
+    id: '5'
+    taskid: 59a6d775-5257-5393-bd32-c938b18fae4c
+    type: condition
+    task:
+      id: 59a6d775-5257-5393-bd32-c938b18fae4c
+      version: -1
+      name: What did the 1-Click Verify find?
+      description: Branches on NodeZero.Verification.Result.
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#default#':
+      - '10'
+      Mitigated:
+      - '6'
+      Found again:
+      - '9'
+    separatecontext: false
+    conditions:
+    - label: Mitigated
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              complex:
+                root: NodeZero.Verification
+                accessor: Result
+                transformers:
+                - operator: LastArrayElement
+            iscontext: true
+          right:
+            value:
+              simple: Mitigated
+    - label: Found again
+      condition:
+      - - operator: isEqualString
+          left:
+            value:
+              complex:
+                root: NodeZero.Verification
+                accessor: Result
+                transformers:
+                - operator: LastArrayElement
+            iscontext: true
+          right:
+            value:
+              simple: FoundAgain
+    continueonerrortype: ''
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 870
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+  '6':
+    id: '6'
+    taskid: ee5009fb-b307-55ca-9c81-67eaee5669fb
+    type: condition
+    task:
+      id: ee5009fb-b307-55ca-9c81-67eaee5669fb
+      version: -1
+      name: Close the incident?
+      description: Checks the CloseIncident input.
+      type: condition
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#default#':
+      - '12'
+      'Yes':
+      - '7'
+    separatecontext: false
+    conditions:
+    - label: 'Yes'
+      condition:
+      - - operator: isTrue
+          left:
+            value:
+              simple: inputs.CloseIncident
+            iscontext: true
+    continueonerrortype: ''
+    view: |-
+      {
+        "position": {
+          "x": 40,
+          "y": 1050
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+  '7':
+    id: '7'
+    taskid: 0c99be12-4da3-50b2-ad96-a7bb4d3eb159
+    type: regular
+    task:
+      id: 0c99be12-4da3-50b2-ad96-a7bb4d3eb159
+      version: -1
+      name: Log the closure
+      description: Prints text to the War Room.
+      scriptName: Print
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '8'
+    scriptarguments:
+      value:
+        simple: 'Closed by the NodeZero - 1-Click Verify playbook. 1-Click Verify pentest ${NodeZero.Verification.PentestId} confirmed the fix (completed ${NodeZero.Verification.CompletedAt}). The pentest in NodeZero: ${NodeZero.Verification.PortalUrl}'
+    separatecontext: false
+    continueonerrortype: ''
+    view: |-
+      {
+        "position": {
+          "x": 40,
+          "y": 1220
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+  '8':
+    id: '8'
+    taskid: ca6b2c96-c18d-5251-811e-aed511f702e4
+    type: regular
+    task:
+      id: ca6b2c96-c18d-5251-811e-aed511f702e4
+      version: -1
+      name: Close the incident
+      description: commands.local.cmd.close.inv
+      script: Builtin|||closeInvestigation
+      type: regular
+      iscommand: true
+      brand: Builtin
+    nexttasks:
+      '#none#':
+      - '12'
+    scriptarguments:
+      closeReason:
+        simple: Resolved
+      closeNotes:
+        simple: NodeZero 1-Click Verify pentest ${NodeZero.Verification.PentestId} confirmed the fix.
+    separatecontext: false
+    continueonerrortype: ''
+    view: |-
+      {
+        "position": {
+          "x": 40,
+          "y": 1390
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+  '9':
+    id: '9'
+    taskid: b551cbe1-7fae-585e-ae68-f07c774aa955
+    type: regular
+    task:
+      id: b551cbe1-7fae-585e-ae68-f07c774aa955
+      version: -1
+      name: Log that the weakness is still there
+      description: Prints text to the War Room.
+      scriptName: Print
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '12'
+    scriptarguments:
+      value:
+        simple: '1-Click Verify pentest ${NodeZero.Verification.PentestId} found the weakness again, so the fix didn''t hold. The incident stays open. The pentest in NodeZero: ${NodeZero.Verification.PortalUrl}'
+    separatecontext: false
+    continueonerrortype: ''
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 1050
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+  '10':
+    id: '10'
+    taskid: 076c4bb3-6291-51ab-bdca-bef6c7d5e568
+    type: regular
+    task:
+      id: 076c4bb3-6291-51ab-bdca-bef6c7d5e568
+      version: -1
+      name: Log that the fix wasn't confirmed
+      description: Prints text to the War Room.
+      scriptName: Print
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '12'
+    scriptarguments:
+      value:
+        simple: '1-Click Verify pentest ${NodeZero.Verification.PentestId} didn''t confirm the fix (result ${NodeZero.Verification.Result}, pentest state ${NodeZero.Verification.State}), for example because it couldn''t reach the asset. The incident stays open. The pentest in NodeZero: ${NodeZero.Verification.PortalUrl}'
+    separatecontext: false
+    continueonerrortype: ''
+    view: |-
+      {
+        "position": {
+          "x": 860,
+          "y": 1050
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+  '11':
+    id: '11'
+    taskid: fc7c02a9-88ff-59bc-abf4-1139fb0bf130
+    type: regular
+    task:
+      id: fc7c02a9-88ff-59bc-abf4-1139fb0bf130
+      version: -1
+      name: Log that NodeZero can't re-test the weakness
+      description: Prints text to the War Room.
+      scriptName: Print
+      type: regular
+      iscommand: false
+      brand: ''
+    nexttasks:
+      '#none#':
+      - '12'
+    scriptarguments:
+      value:
+        simple: NodeZero says this weakness can't be re-tested with 1-Click Verify, so no pentest was started.
+    separatecontext: false
+    continueonerrortype: ''
+    view: |-
+      {
+        "position": {
+          "x": 860,
+          "y": 370
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+  '12':
+    id: '12'
+    taskid: fb148574-3f80-5a9c-9dfa-8b20a4c92705
+    type: title
+    task:
+      id: fb148574-3f80-5a9c-9dfa-8b20a4c92705
+      version: -1
+      name: Done
+      description: ''
+      type: title
+      iscommand: false
+      brand: ''
+    separatecontext: false
+    continueonerrortype: ''
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 1560
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+view: |-
+  {
+    "linkLabelsPosition": {},
+    "paper": {
+      "dimensions": {
+        "height": 1575,
+        "width": 1200,
+        "x": 40,
+        "y": 50
+      }
+    }
+  }
+inputs:
+- key: FindingSeriesUuid
+  value:
+    simple: ${incident.dbotMirrorId}
+  required: true
+  description: The finding_series_uuid of the weakness series to re-test. Defaults to the incident's mirror ID.
+  playbookInputQuery: null
+- key: CloseIncident
+  value:
+    simple: 'true'
+  required: false
+  description: Whether to close the incident when the pentest confirms the fix (true or false).
+  playbookInputQuery: null
+- key: TimeoutSeconds
+  value:
+    simple: '86400'
+  required: false
+  description: How long to wait for the result, in seconds.
+  playbookInputQuery: null
+outputs:
+- contextPath: NodeZero.Verification.PentestId
+  description: The ID of the 1-Click Verify pentest.
+  type: string
+- contextPath: NodeZero.Verification.Result
+  description: 'The result for the weakness series: Mitigated, FoundAgain, NotConfirmed or Pending.'
+  type: string
+- contextPath: NodeZero.Verification.PortalUrl
+  description: The link to the pentest in the Horizon3.ai Portal.
+  type: string
+tests:
+- No tests (auto formatted)

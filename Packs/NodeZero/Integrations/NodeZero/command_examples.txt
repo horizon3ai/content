@@ -1,2 +1,4 @@
 !nodezero-weakness-series-fetch
 !nodezero-weakness-series-fetch since="30 days" severity=CRITICAL,HIGH status=REGRESSED limit=10
+!nodezero-weakness-series-verify finding_series_uuid="00000000-0000-4000-8000-0000000000a1/HostTab/00000000-0000-4000-8000-0000000000b1/ServiceTab/tcp/443/FindingEvidenceEdgeTab/CVE-2021-44228"
+!nodezero-verification-get pentest_id=0b000000-0006-4000-8000-000000000006
